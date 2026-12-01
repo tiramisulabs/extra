@@ -6,8 +6,9 @@ import {
 	SpanKind,
 	SpanStatusCode,
 } from '@opentelemetry/api';
+import { collectorSpanName } from '../attributes';
 import type { InteractionContextScope } from '../context-scope';
-import { currentInteractionFlow, type InteractionFlowCarrier, withInteractionFlow } from '../flow';
+import { currentInteractionFlow, FlowSpan, type InteractionFlowCarrier, withInteractionFlow } from '../flow';
 import type { TraceSource } from '../options';
 import { getCurrentSpan, getTracer } from '../trace-api';
 import type { InstrumentTarget } from './deps';
@@ -200,6 +201,12 @@ function createCommandHooks(deps: InteractionInstrumentDeps) {
 			beginChild(context, 'Middlewares');
 		}),
 		onAfterRun: safeHook((context: unknown, error: unknown) => {
+			if (error !== undefined && error !== null) {
+				const key = asContextKey(context);
+				if (key && !failures.has(key)) {
+					recordFailure(context, { phase: 'run', errorType: errorTypeOf(error) });
+				}
+			}
 			if (!shouldTrace(deps, 'command', context)) return;
 			endChild(context);
 			if (error !== undefined && error !== null) annotateRootError(error);
@@ -242,6 +249,12 @@ function createComponentHooks(kind: 'component' | 'modal', deps: InteractionInst
 			beginChild(context, 'Middlewares');
 		}),
 		onAfterRun: safeHook((context: unknown, error: unknown) => {
+			if (error !== undefined && error !== null) {
+				const key = asContextKey(context);
+				if (key && !failures.has(key)) {
+					recordFailure(context, { phase: 'run', errorType: errorTypeOf(error) });
+				}
+			}
 			if (!shouldTrace(deps, kind, context)) return;
 			endChild(context);
 			if (error !== undefined && error !== null) annotateRootError(error);
@@ -620,6 +633,7 @@ type CollectorRegistration = {
 	flow: InteractionFlowCarrier;
 	registeredAt: number;
 	timeoutMs?: number;
+	waitFor?: boolean;
 };
 
 function matcherLabel(matcher: unknown): string | undefined {
@@ -723,14 +737,6 @@ function collectorOutcome(registration: CollectorRegistration, reason: unknown, 
 	);
 }
 
-function collectorSpanName(kind: 'component' | 'modal', interaction: unknown): string {
-	const source = recordOf(interaction);
-	const nested = recordOf(source.interaction);
-	const customId = source.customId ?? nested.customId;
-	const family = typeof customId === 'string' ? customId.split(':', 1)[0] : undefined;
-	return family ? `${kind} collector ${family}` : `${kind} collector`;
-}
-
 /** Collector callbacks bypass Seyfert contextScopes, so route their dispatchers through the same interaction scope. */
 export function instrumentInteractionCollectors(target: InstrumentTarget, scope: InteractionContextScope): () => void {
 	const components = (target.client as CollectorClient | undefined)?.components;
@@ -738,6 +744,7 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 
 	const rowFlows = new WeakMap<CollectorRow, CollectorRegistration>();
 	const modalFlows = new Map<unknown, CollectorRegistration>();
+	const waitForComponents = new WeakSet<object>();
 	const callbackErrors = new WeakSet<object>();
 	const restorations: Array<() => void> = [];
 
@@ -761,7 +768,10 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 			const row = this.values?.get(messageId);
 			if (registration && row) rowFlows.set(row, registration);
 			if (registration && result !== null && typeof result === 'object') {
-				const collector = result as { run?: (...args: unknown[]) => unknown };
+				const collector = result as {
+					run?: (...args: unknown[]) => unknown;
+					waitFor?: (matcher: unknown, timeout?: unknown) => unknown;
+				};
 				const originalRun = collector.run;
 				if (typeof originalRun === 'function') {
 					collector.run = function otelCollectorRun(this: unknown, matcher: unknown, callback: unknown, ...runArgs) {
@@ -793,6 +803,38 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 						return originalRun.call(this, matcher, wrappedCallback, ...runArgs);
 					};
 				}
+				const originalWaitFor = collector.waitFor;
+				if (typeof originalWaitFor === 'function') {
+					collector.waitFor = function otelCollectorWaitFor(this: unknown, matcher: unknown, waitTimeout?: unknown) {
+						const activeFlow = currentInteractionFlow();
+						const waitTimeoutMs = typeof waitTimeout === 'number' && waitTimeout > 0 ? waitTimeout : timeoutMs;
+						const matcherText = matcherLabel(matcher);
+						const rowComponents = (row as { components?: unknown[] } | undefined)?.components;
+						const beforeLen = Array.isArray(rowComponents) ? rowComponents.length : 0;
+						const registeredAt = performance.now();
+						recordCollectorRegistration('component', matcher, waitTimeoutMs);
+						const promise = originalWaitFor.call(this, matcher, waitTimeout);
+						const added =
+							Array.isArray(rowComponents) && rowComponents.length > beforeLen
+								? rowComponents[rowComponents.length - 1]
+								: undefined;
+						if (!added || typeof added !== 'object' || !activeFlow?.control || !isPromiseLike(promise)) {
+							return promise;
+						}
+						waitForComponents.add(added);
+						activeFlow.control.suspend();
+						return Promise.resolve(promise).then(interaction => {
+							activeFlow.control?.resume({
+								kind: 'component',
+								interaction,
+								registeredAt,
+								timeoutMs: waitTimeoutMs,
+								matcher: matcherText,
+							});
+							return interaction;
+						});
+					};
+				}
 			}
 			return result;
 		};
@@ -808,6 +850,15 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 			const row = this.values?.get(messageId);
 			const registration = row ? rowFlows.get(row) : undefined;
 			if (!registration) return originalComponent.call(this, messageId, interaction);
+			const rowComponents = (row as { components?: Array<{ match?: (id: string) => boolean }> }).components;
+			const customId = recordOf(interaction).customId;
+			const matched =
+				typeof customId === 'string' && Array.isArray(rowComponents)
+					? rowComponents.find(entry => entry.match?.(customId))
+					: undefined;
+			if (matched && waitForComponents.has(matched)) {
+				return originalComponent.call(this, messageId, interaction);
+			}
 			return scope(
 				interaction,
 				() => {
@@ -857,6 +908,26 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 	if (modals) {
 		const originalSet = modals.set;
 		const wrappedSet = function otelModalSet(this: typeof modals, key: unknown, value: unknown) {
+			const activeFlow = currentInteractionFlow();
+			const pending = activeFlow?.control?.pendingModalWait;
+			if (activeFlow?.control && pending) {
+				activeFlow.control.pendingModalWait = undefined;
+				const registeredAt = performance.now();
+				pending.registeredAt = registeredAt;
+				pending.suspended = true;
+				recordCollectorRegistration('modal', undefined, pending.timeoutMs);
+				const capturedFlow = collectorFlow();
+				if (capturedFlow) {
+					modalFlows.set(key, {
+						flow: capturedFlow,
+						registeredAt,
+						timeoutMs: pending.timeoutMs,
+						waitFor: true,
+					});
+				}
+				activeFlow.control.suspend();
+				return originalSet.call(this, key, value);
+			}
 			const flow = collectorFlow();
 			if (flow) {
 				modalFlows.set(key, { flow, registeredAt: performance.now() });
@@ -884,7 +955,7 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 	if (typeof originalModal === 'function') {
 		const wrapped = function otelCollectedModal(this: CollectorRegistry, interaction: unknown) {
 			const registration = modalFlows.get(interactionUserId(interaction));
-			if (!registration) return originalModal.call(this, interaction);
+			if (!registration || registration.waitFor) return originalModal.call(this, interaction);
 			return scope(
 				interaction,
 				() => {
@@ -950,7 +1021,10 @@ function createInteractionInstrumentor(deps: InteractionInstrumentDeps): Interac
 				// Leave Middlewares (if open) and enter Run under the active root span.
 				const span = beginChild(context, 'Run');
 				if (!span) return original.call(this, context, ...rest);
-				const runContext = otelTrace.setSpan(otelContext.active(), span);
+				const flow = currentInteractionFlow();
+				const slot = flow?.control ? new FlowSpan(span) : undefined;
+				if (slot) flow?.control?.bindChildSlot(slot);
+				const runContext = otelTrace.setSpan(otelContext.active(), slot ?? span);
 				return otelContext.with(runContext, () => original.call(this, context, ...rest));
 			};
 			wrapped.add(instance);
