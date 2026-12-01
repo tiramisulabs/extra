@@ -8,6 +8,7 @@ import {
 	type Tracer,
 	trace,
 } from '@opentelemetry/api';
+import { unwrapFlowSpan } from './flow';
 
 export const INSTRUMENTATION_SCOPE_NAME = '@slipher/opentelemetry';
 
@@ -85,7 +86,7 @@ export function startSpan(name: string, options?: SpanOptions, context?: Context
 }
 
 export function getCurrentSpan(): Span | undefined {
-	return trace.getActiveSpan();
+	return unwrapFlowSpan(trace.getActiveSpan());
 }
 
 export function setAttributes(attributes: Attributes): boolean {
