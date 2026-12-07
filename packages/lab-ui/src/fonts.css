@@ -1,65 +1,9 @@
-/* Pinned gg sans assets from Discord stable build 634304. */
-
-@font-face {
-	font-family: "gg sans";
-	font-style: normal;
-	font-weight: 400;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-400-normal.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: italic;
-	font-weight: 400;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-400-italic.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: normal;
-	font-weight: 500;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-500-normal.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: italic;
-	font-weight: 500;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-500-italic.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: normal;
-	font-weight: 600;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-600-normal.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: italic;
-	font-weight: 600;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-600-italic.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: normal;
-	font-weight: 700;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-700-normal.woff2") format("woff2");
-}
-
-@font-face {
-	font-family: "gg sans";
-	font-style: italic;
-	font-weight: 700;
-	font-display: swap;
-	src: url("./assets/fonts/gg-sans-700-italic.woff2") format("woff2");
-}
+/* Noto Sans (SIL OFL 1.1) is Discord's own fallback; gg sans is proprietary and not shipped. */
+@import "@fontsource/noto-sans/latin-400.css";
+@import "@fontsource/noto-sans/latin-400-italic.css";
+@import "@fontsource/noto-sans/latin-500.css";
+@import "@fontsource/noto-sans/latin-500-italic.css";
+@import "@fontsource/noto-sans/latin-600.css";
+@import "@fontsource/noto-sans/latin-600-italic.css";
+@import "@fontsource/noto-sans/latin-700.css";
+@import "@fontsource/noto-sans/latin-700-italic.css";

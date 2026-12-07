@@ -223,6 +223,9 @@ importers:
       '@biomejs/biome':
         specifier: 2.5.1
         version: 2.5.1
+      '@fontsource/noto-sans':
+        specifier: 5.3.0
+        version: 5.3.0
       '@slipher/lab':
         specifier: workspace:*
         version: link:../lab
@@ -781,6 +784,9 @@ packages:
     resolution: {integrity: sha512-+CNAzxglkrpNf/kKywqQfk74QjtceuOE7Qm+AF8miRvPF/wmmK5+OJOgVh3AVTT3RP2mH3+FOaxlE5v72owk0A==}
     engines: {node: ^20.19.0 || ^22.13.0 || >=24}
 
+  '@fontsource/noto-sans@5.3.0':
+    resolution: {integrity: sha512-fBCog2PY7DiVVTEEqtI/Qdinx/knobHYfoGpjFXdfBX5RoJaBp1Prw2G75p0OIsdlMZg3cLo0c+YbIUYOxnQJw==}
+
   '@grpc/grpc-js@1.14.4':
     resolution: {integrity: sha512-k9Dj3DV/itK9D06Y8f190Qgop7/Ui+D0njFV3LHMPwPT75DpXLQohE9Wmz0QElrJnzsjB7KPWiKJbOl7IPDArQ==}
     engines: {node: '>=12.10.0'}
@@ -1290,7 +1296,7 @@ packages:
     hasBin: true
     peerDependencies:
       '@slipher/lab-ui': workspace:^
-      '@slipher/testing': workspace:^
+      '@slipher/testing': ^2.0.1-0
       seyfert: '>=5.1.0'
     peerDependenciesMeta:
       '@slipher/lab-ui':
@@ -2609,6 +2615,8 @@ snapshots:
     dependencies:
       '@eslint/core': 1.2.1
       levn: 0.4.1
+
+  '@fontsource/noto-sans@5.3.0': {}
 
   '@grpc/grpc-js@1.14.4':
     dependencies:

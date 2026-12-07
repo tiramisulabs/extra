@@ -59,7 +59,7 @@
 	},
 	"peerDependencies": {
 		"seyfert": ">=5.1.0",
-		"@slipher/testing": "workspace:^",
+		"@slipher/testing": "^2.0.1-0",
 		"@slipher/lab-ui": "workspace:^"
 	},
 	"peerDependenciesMeta": {

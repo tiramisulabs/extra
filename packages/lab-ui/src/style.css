@@ -68,7 +68,7 @@
 	--message-line-height: 1.375rem;
 	--shadow-float: 0 8px 24px rgb(0 0 0 / 45%);
 
-	--font: "gg sans", "Noto Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
+	--font: "Noto Sans", "gg sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
 	--mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
 
 	color-scheme: dark;
