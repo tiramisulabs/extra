@@ -35,6 +35,12 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 const durationMs = (span: { duration: [number, number] }) => span.duration[0] * 1_000 + span.duration[1] / 1e6;
 
+// "Excludes the wait" is asserted by ordering, not by a fixed millisecond cut-off that slow CI runners overshoot:
+// a span that parks must already be finished when the triggering call returns, and a continuation's duration
+// must fit in the `performance.now()` window of the call that resumed it (span durations use the same clock).
+const finishedSpan = (exporter: InMemorySpanExporter, name: string) =>
+	exporter.getFinishedSpans().some(span => span.name === name);
+
 describe('waitFor span splitting', () => {
 	test('splits modal waitFor into opener and linked continuation spans without including user wait time', async () => {
 		const exporter = new InMemorySpanExporter();
@@ -77,25 +83,26 @@ describe('waitFor span splitting', () => {
 		});
 
 		await bot.clickButton('open-modal', { allowSyntheticSource: true });
-		await sleep(50);
-
-		const finishedWhileWaiting = exporter.getFinishedSpans();
+		const clickEndedAt = performance.now();
 		assert.ok(
-			finishedWhileWaiting.some(span => span.name === 'component open-modal'),
-			'opener span should end as soon as modal waitFor parks',
+			finishedSpan(exporter, 'component open-modal'),
+			'opener span should end as soon as modal waitFor parks, before the user wait starts',
 		);
+		await sleep(50);
 		assert.equal(
-			finishedWhileWaiting.some(span => span.name === 'modal collector sample-modal'),
+			finishedSpan(exporter, 'modal collector sample-modal'),
 			false,
 			'continuation span should not exist before user submits',
 		);
 
+		const submitStartedAt = performance.now();
 		const result = await bot.submitModal('sample-modal:42', { value: 'hello' });
 		assert.equal(result.content, 'got:hello');
 
 		await metricReader.forceFlush();
 
 		const spans = exporter.getFinishedSpans();
+		const submitWindowMs = performance.now() - submitStartedAt;
 		const opener = spans.find(span => span.name === 'component open-modal');
 		const modalSpans = spans.filter(span => span.name === 'modal collector sample-modal');
 		const work = spans.find(span => span.name === 'post-modal work');
@@ -105,11 +112,13 @@ describe('waitFor span splitting', () => {
 		const modalSpan = modalSpans[0];
 		assert.ok(work);
 
-		assert.ok(durationMs(opener) < 40, `opener span should exclude the 50ms wait, got ${durationMs(opener)}ms`);
-		assert.ok(durationMs(modalSpan) < 40, `modal span should exclude the 50ms wait, got ${durationMs(modalSpan)}ms`);
 		assert.ok(
-			Number(modalSpan.attributes['seyfert.collector.wait_duration_ms']) >= 40,
-			`wait_duration_ms should capture the ~50ms wait, got ${modalSpan.attributes['seyfert.collector.wait_duration_ms']}`,
+			durationMs(modalSpan) <= submitWindowMs,
+			`modal span should start at submit, after the wait: ${durationMs(modalSpan)}ms > ${submitWindowMs}ms submit window`,
+		);
+		assert.ok(
+			Number(modalSpan.attributes['seyfert.collector.wait_duration_ms']) >= submitStartedAt - clickEndedAt,
+			`wait_duration_ms should cover the wait between click and submit (${submitStartedAt - clickEndedAt}ms), got ${modalSpan.attributes['seyfert.collector.wait_duration_ms']}`,
 		);
 
 		assert.equal(modalSpan.spanContext().traceId, opener.spanContext().traceId);
@@ -249,6 +258,7 @@ describe('waitFor span splitting', () => {
 
 		await bot.clickButton('chained-flow', { allowSyntheticSource: true });
 		await bot.submitModal('remove-videos', { value: 'https://example.com' });
+		const submitEndedAt = performance.now();
 
 		// While parked on collector.waitFor, the modal continuation span must ALREADY be ended.
 		assert.ok(
@@ -257,9 +267,11 @@ describe('waitFor span splitting', () => {
 		);
 
 		await sleep(40);
+		const confirmStartedAt = performance.now();
 		await bot.clickButton('remove-confirm:1');
 
 		const spans = exporter.getFinishedSpans();
+		const confirmWindowMs = performance.now() - confirmStartedAt;
 		const opener = spans.find(span => span.name === 'component chained-flow');
 		const modalSpan = spans.find(span => span.name === 'modal collector remove-videos');
 		const matchWork = spans.find(span => span.name === 'match clips');
@@ -284,10 +296,13 @@ describe('waitFor span splitting', () => {
 		assert.equal(confirmSpan.attributes['seyfert.collector.type'], 'component');
 		assert.equal(confirmSpan.attributes['seyfert.collector.matcher'], 'remove-confirm:1');
 		assert.equal(confirmSpan.attributes['seyfert.collector.result'], 'completed');
-		assert.ok(Number(confirmSpan.attributes['seyfert.collector.wait_duration_ms']) >= 30);
 		assert.ok(
-			durationMs(confirmSpan) < 35,
-			`confirm span should exclude the 40ms wait, got ${durationMs(confirmSpan)}ms`,
+			Number(confirmSpan.attributes['seyfert.collector.wait_duration_ms']) >= confirmStartedAt - submitEndedAt,
+			`wait_duration_ms should cover the wait between submit and confirm (${confirmStartedAt - submitEndedAt}ms), got ${confirmSpan.attributes['seyfert.collector.wait_duration_ms']}`,
+		);
+		assert.ok(
+			durationMs(confirmSpan) <= confirmWindowMs,
+			`confirm span should start at the click, after the wait: ${durationMs(confirmSpan)}ms > ${confirmWindowMs}ms click window`,
 		);
 		assert.ok(confirmSpan.events.some(event => event.name === 'seyfert.button.clicked'));
 		assert.equal(confirmSpan.attributes['seyfert.interaction.response_type'], 'defer');
@@ -311,6 +326,7 @@ describe('waitFor span splitting', () => {
 			},
 		});
 
+		let openerEndedBeforeTimeout = false;
 		class ExpiringConfirmButton extends ComponentCommand {
 			componentType = 'Button' as const;
 			customId = 'expiring-confirm';
@@ -328,6 +344,7 @@ describe('waitFor span splitting', () => {
 				);
 				const collector = reply.createComponentCollector();
 				const confirm = await collector.waitFor('confirm:1', 30);
+				openerEndedBeforeTimeout = finishedSpan(exporter, 'component expiring-confirm');
 				collector.stop();
 				if (!confirm) {
 					getTracer().startSpan('confirm timeout edit').end();
@@ -352,7 +369,7 @@ describe('waitFor span splitting', () => {
 		assert.ok(opener);
 		assert.ok(timeoutSpan);
 		assert.ok(editWork);
-		assert.ok(durationMs(opener) < 25, `opener span should exclude the 30ms timeout, got ${durationMs(opener)}ms`);
+		assert.ok(openerEndedBeforeTimeout, 'opener span should end when collector.waitFor parks, before the 30ms timeout');
 		assert.equal(timeoutSpan.spanContext().traceId, opener.spanContext().traceId);
 		assert.equal(timeoutSpan.attributes['seyfert.flow_id'], opener.attributes['seyfert.flow_id']);
 		assert.equal(timeoutSpan.attributes['seyfert.collector.type'], 'component');
@@ -450,11 +467,11 @@ describe('waitFor span splitting', () => {
 		bot.client.components.set([TransformedModalButton], loadOptions);
 
 		await bot.clickButton('transformed-modal', { allowSyntheticSource: true });
+		assert.ok(
+			finishedSpan(exporter, 'Run'),
+			'Run child span should end as soon as modal waitFor parks, before the user wait starts',
+		);
 		await sleep(40);
-
-		const finishedWhileWaiting = exporter.getFinishedSpans();
-		const runWhileWaiting = finishedWhileWaiting.find(span => span.name === 'Run');
-		assert.ok(runWhileWaiting, 'Run child span should end as soon as modal waitFor parks');
 
 		const result = await bot.submitModal('transformed-form', { value: 'ok' });
 		assert.equal(result.content, 'done');
@@ -471,7 +488,6 @@ describe('waitFor span splitting', () => {
 		assert.ok(modalSpan);
 		assert.ok(work);
 
-		assert.ok(durationMs(run) < 35, `Run span should exclude the 40ms wait, got ${durationMs(run)}ms`);
 		assert.equal(modalSpan.spanContext().traceId, opener.spanContext().traceId);
 		assert.equal(modalSpan.parentSpanContext?.spanId, run.spanContext().spanId);
 		assert.equal(work.parentSpanContext?.spanId, modalSpan.spanContext().spanId);
@@ -513,32 +529,44 @@ describe('waitFor span splitting', () => {
 			plugins: [plugin],
 		});
 
+		const durationPoints = () =>
+			// The exporter keeps every export; the last one holds the current cumulative state.
+			metricExporter
+				.getMetrics()
+				.slice(-1)
+				.flatMap(rm => rm.scopeMetrics)
+				.flatMap(sm => sm.metrics)
+				.filter(m => m.descriptor.name === 'seyfert.interaction.duration')
+				.flatMap(
+					m => m.dataPoints as Array<{ attributes: Record<string, unknown>; value: { sum?: number; max?: number } }>,
+				);
+		const pointOf = (points: ReturnType<typeof durationPoints>, kind: string) =>
+			points.find(p => p.attributes['seyfert.interaction.kind'] === kind);
+
 		await bot.clickButton('metrics-only-modal', { allowSyntheticSource: true });
-		await sleep(50);
-		await bot.submitModal('metrics-form', { value: 'v' });
-
 		await metricReader.forceFlush();
+		const parkedComponentPoint = pointOf(durationPoints(), 'component');
+		assert.ok(parkedComponentPoint, 'opener metric should be recorded when modal waitFor parks, before the wait');
+		await sleep(50);
 
-		const points = metricExporter
-			.getMetrics()
-			.flatMap(rm => rm.scopeMetrics)
-			.flatMap(sm => sm.metrics)
-			.filter(m => m.descriptor.name === 'seyfert.interaction.duration')
-			.flatMap(
-				m => m.dataPoints as Array<{ attributes: Record<string, unknown>; value: { sum?: number; max?: number } }>,
-			);
+		const submitStartedAt = performance.now();
+		await bot.submitModal('metrics-form', { value: 'v' });
+		await metricReader.forceFlush();
+		const submitWindowMs = performance.now() - submitStartedAt;
 
-		const componentPoint = points.find(p => p.attributes['seyfert.interaction.kind'] === 'component');
-		const modalPoint = points.find(p => p.attributes['seyfert.interaction.kind'] === 'modal');
+		const points = durationPoints();
+		const componentPoint = pointOf(points, 'component');
+		const modalPoint = pointOf(points, 'modal');
 		assert.ok(componentPoint);
 		assert.ok(modalPoint);
-		assert.ok(
-			(componentPoint.value.max ?? 0) < 0.04,
-			`opener metric should exclude the 50ms wait, got ${componentPoint.value.max}s`,
+		assert.equal(
+			componentPoint.value.max,
+			parkedComponentPoint.value.max,
+			'opener metric should not grow while the user is waiting',
 		);
 		assert.ok(
-			(modalPoint.value.max ?? 0) < 0.04,
-			`continuation metric should exclude the 50ms wait, got ${modalPoint.value.max}s`,
+			(modalPoint.value.max ?? 0) * 1_000 <= submitWindowMs,
+			`continuation metric should start at submit, after the wait: ${modalPoint.value.max}s > ${submitWindowMs}ms submit window`,
 		);
 	});
 });
