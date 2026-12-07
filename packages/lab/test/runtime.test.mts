@@ -97,7 +97,7 @@ describe('lab runtime', () => {
 			await session.dispose();
 		}
 	});
-	test('a member keeps the user id it is given instead of deriving one from its name', async () => {
+	test('a member keeps the id it is pinned with and otherwise derives a stable one from its name', async () => {
 		const pinned = '1300000000000000001';
 		const seeded = defineProject({
 			name: 'pinned-member',
@@ -110,7 +110,7 @@ describe('lab runtime', () => {
 						const guild = w.guild('guild');
 						w.channel('channel', guild);
 						w.role('mod', guild);
-						w.member('staff', guild, { user: apiUser({ id: pinned }) });
+						w.member('staff', guild, { id: pinned, user: apiUser({ username: 'reviewer' }) });
 						w.member('visitor', guild);
 					},
 					actors: refs => ({
@@ -120,10 +120,12 @@ describe('lab runtime', () => {
 			],
 			bot: () => ({}),
 		});
+		let visitorId = '';
 		const session = createSession(seeded, { scenario: { id: 'pinned', version: 1 } });
 		await session.start();
 		try {
 			const description = await session.describe();
+			visitorId = description.refs.visitor;
 			expect(description.refs.staff).toBe(pinned);
 			expect(description.refs.visitor).not.toBe(pinned);
 			expect(description.guilds[0].members.map(member => member.id)).toContain(pinned);
@@ -135,15 +137,12 @@ describe('lab runtime', () => {
 		} finally {
 			await session.dispose();
 		}
-		const replayed = createSession(seeded, {
-			scenario: { id: 'pinned', version: 1 },
-			refs: { staff: '1300000000000000002' },
-		});
-		await replayed.start();
+		const fresh = createSession(seeded, { scenario: { id: 'pinned', version: 1 } });
+		await fresh.start();
 		try {
-			expect((await replayed.describe()).refs.staff).toBe('1300000000000000002');
+			expect((await fresh.describe()).refs.visitor).toBe(visitorId);
 		} finally {
-			await replayed.dispose();
+			await fresh.dispose();
 		}
 	});
 

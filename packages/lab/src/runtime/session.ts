@@ -251,7 +251,7 @@ async function bootRun<R>(
 	const refs: Record<string, string> = Object.create(null);
 	const builder = mockWorld();
 	const ref = createRef(project, preset, refs);
-	const world = scenarioWorld(builder, ref, refs, preset.refs);
+	const world = scenarioWorld(builder, ref, refs);
 	for (const layer of layers) layer.world?.(world, { params, ref });
 	for (const name of Object.keys(preset.refs ?? {}))
 		if (!refs[name]) throw new Error(`Preset overrides unknown ref "${name}"`);
@@ -341,12 +341,7 @@ function createRef<R>(project: Project<R>, preset: Preset, refs: Record<string, 
 	};
 }
 
-function scenarioWorld(
-	builder: WorldBuilder,
-	ref: Ref,
-	refs: Record<string, string>,
-	presetRefs: Record<string, string> | undefined,
-): ScenarioWorld {
+function scenarioWorld(builder: WorldBuilder, ref: Ref, refs: Record<string, string>): ScenarioWorld {
 	// The bot does not exist yet, so refs resolve against the names declared so far.
 	const declared = (name: string): string => {
 		if (refs[name] || Object.values(refs).includes(name)) return refs[name] ?? name;
@@ -362,11 +357,12 @@ function scenarioWorld(
 		channel: (name, guild, options) =>
 			builder.registerChannel(declared(guild), { ...options, id: ref(name, options?.id) }).id,
 		member: (name, guild, options) => {
-			// apiUser() mints a fresh id when none is given, so a preset (a replay) outranks the user's id instead of
-			// conflicting with the previous run's generated one.
-			const id = ref(name, presetRefs?.[name] ? undefined : options?.user?.id);
-			return builder.registerMember(declared(guild), { ...options, user: { ...apiUser({ id }), ...options?.user, id } })
-				.user.id;
+			const { id: override, ...memberOptions } = options ?? {};
+			const id = ref(name, override);
+			return builder.registerMember(declared(guild), {
+				...memberOptions,
+				user: { ...apiUser({ id }), ...memberOptions.user, id },
+			}).user.id;
 		},
 		message: (name, channel, options) =>
 			builder.registerMessage(declared(channel), { ...options, id: ref(name, options?.id) }).id,
