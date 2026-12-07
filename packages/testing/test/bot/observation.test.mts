@@ -623,7 +623,9 @@ test('a button modal remains available after its handler returns', async () => {
 		expect(panel).toBeDefined();
 		await bot.clickButton('open-details', { guildId: guild.id, channel, user: actor.user, source: panel?.id });
 		await new Promise(resolve => setTimeout(resolve, 50));
-		const modalCallback = bot.restCalls().findLast(action => (action.body as { type?: number } | undefined)?.type === 9);
+		const modalCallback = bot
+			.restCalls()
+			.findLast(action => (action.body as { type?: number } | undefined)?.type === 9);
 		expect(events).toContainEqual(
 			expect.objectContaining({ type: 'dispatch', phase: 'end', dispatchId: modalCallback?.dispatchId }),
 		);

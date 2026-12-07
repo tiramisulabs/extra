@@ -6,7 +6,7 @@ import { afterEach, expect, test } from 'vitest';
 import { type LabHost, startHost } from '../src/host';
 import { PROTOCOL_VERSION } from '../src/protocol';
 import { createCheckpoint } from '../src/runtime';
-import { closeHosts, tempDataDir } from './helpers.mjs';
+import { closeHosts, readUntil, tempDataDir } from './helpers.mjs';
 
 const fixture = resolve(process.cwd(), 'test/fixtures/project.cjs');
 const life = resolve(process.cwd(), 'test/fixtures/lifecycle.cjs');
@@ -143,13 +143,10 @@ test('start, act, SSE reconnect, view and inspect over RPC', async () => {
 	).toBe(true);
 	const inspect = await rpc(host.url, 9, 'session.inspect');
 	expect(inspect.value).toMatchObject({ world: expect.any(Object), pending: expect.any(Object) });
-	const first = await reader?.read();
-	const text = new TextDecoder().decode(first?.value);
-	expect(text).toContain('event: session-started');
+	expect(await readUntil(reader!, 'event: session-started')).toContain('event: session-started');
 	const reconnect = await fetch(`${host.url}/api/events`, { headers: { 'Last-Event-ID': '0' } });
 	const replayReader = reconnect.body?.getReader();
-	const replay = new TextDecoder().decode((await replayReader?.read())?.value);
-	expect(replay).toContain('event: session-started');
+	expect(await readUntil(replayReader!, 'event: session-started')).toContain('event: session-started');
 	await reader?.cancel();
 	await replayReader?.cancel();
 });

@@ -6,7 +6,7 @@ import { afterEach, expect, test } from 'vitest';
 import { type LabHost, startHost } from '../src/host';
 import { PROTOCOL_VERSION, validateHostInfo } from '../src/protocol';
 import { createCheckpoint } from '../src/runtime';
-import { closeHosts, hostedRequest, tempDataDir } from './helpers.mjs';
+import { closeHosts, hostedRequest, readUntil, tempDataDir } from './helpers.mjs';
 
 const origin = 'https://preview.example.test';
 const preset = { scenario: { id: 'hosted', version: 1 } };
@@ -58,24 +58,6 @@ async function untilEnded(host: LabHost, cookie: string, reason: string) {
 		await new Promise(done => setTimeout(done, 10));
 	}
 	throw new Error(`Run did not end with ${reason}`);
-}
-
-async function readUntil(reader: ReadableStreamDefaultReader<Uint8Array>, needle: string): Promise<string> {
-	let text = '';
-	while (!text.includes(needle)) {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const chunk = await Promise.race([
-			reader.read(),
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error(`SSE did not emit ${needle}`)), 5000);
-			}),
-		]).finally(() => {
-			if (timer) clearTimeout(timer);
-		});
-		if (chunk.done) throw new Error(`SSE closed before ${needle}`);
-		text += new TextDecoder().decode(chunk.value);
-	}
-	return text;
 }
 
 function partialPost(host: LabHost, path: string, cookie: string, value: unknown) {
@@ -141,10 +123,10 @@ test('hosted run isolation covers acts, reset, checkpoints and SSE history', asy
 	const eventsB = await api(host, '/api/events', { cookie: b.cookie, headers: { 'Last-Event-ID': '0' } });
 	const aReader = eventsA.body!.getReader();
 	const bReader = eventsB.body!.getReader();
-	const aChunk = await readUntil(aReader, 'session-event');
-	const bChunk = new TextDecoder().decode((await bReader.read()).value);
-	expect(aChunk).toContain('session-event');
-	expect(bChunk).not.toContain('session-event');
+	const aHistory = await readUntil(aReader, '"type":"dispatch"');
+	const bHistory = await readUntil(bReader, 'event: session-started');
+	expect(aHistory).toContain('event: session-started');
+	expect(bHistory).not.toContain('"type":"dispatch"');
 	await aReader.cancel();
 	await bReader.cancel();
 	expect(await (await rpc(host, b.cookie!, 'session.act', action)).json()).toMatchObject({ ok: true });

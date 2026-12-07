@@ -12,6 +12,20 @@ import type { LabSnapshot } from '../src/bridge';
 import { shortRevision } from '../src/format';
 import { HostClient } from '../src/HostClient';
 
+/** SSE chunk boundaries vary by runtime: keep reading until `needle` arrives. */
+async function readEvents(reader: ReadableStreamDefaultReader<Uint8Array>, needle: string): Promise<string> {
+	const decoder = new TextDecoder();
+	const deadline = Date.now() + 5000;
+	let text = '';
+	while (!text.includes(needle)) {
+		if (Date.now() > deadline) throw new Error(`SSE did not emit ${needle}`);
+		const chunk = await reader.read();
+		if (chunk.done) throw new Error(`SSE closed before ${needle}`);
+		text += decoder.decode(chunk.value, { stream: true });
+	}
+	return text;
+}
+
 test('HostClient drives a child session through HTTP and exposes action failures', async () => {
 	const host = await startHost({ projectModule: resolve(process.cwd(), '../lab/test/fixtures/project.cjs') });
 	try {
@@ -90,7 +104,7 @@ test('HostClient drives a child session through HTTP and exposes action failures
 			/cannot view channel/,
 		);
 		assert.match(snapshots.at(-1)?.error ?? '', /cannot view channel/);
-		assert.match(new TextDecoder().decode((await eventReader?.read())?.value), /session-started/);
+		assert.match(await readEvents(eventReader!, 'session-started'), /session-started/);
 		await eventReader?.cancel();
 		unsubscribe();
 	} finally {

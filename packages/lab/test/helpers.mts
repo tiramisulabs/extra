@@ -63,3 +63,22 @@ export function hostedRequest(
 		req.end(options.body === undefined ? undefined : JSON.stringify(options.body));
 	});
 }
+
+/** Reads an SSE stream until `needle` arrives; chunk boundaries vary by runtime, so never assert on a single read. */
+export async function readUntil(reader: ReadableStreamDefaultReader<Uint8Array>, needle: string): Promise<string> {
+	let text = '';
+	while (!text.includes(needle)) {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const chunk = await Promise.race([
+			reader.read(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`SSE did not emit ${needle}`)), 5000);
+			}),
+		]).finally(() => {
+			if (timer) clearTimeout(timer);
+		});
+		if (chunk.done) throw new Error(`SSE closed before ${needle}`);
+		text += new TextDecoder().decode(chunk.value);
+	}
+	return text;
+}
