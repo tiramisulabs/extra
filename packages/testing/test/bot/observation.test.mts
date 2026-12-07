@@ -317,6 +317,17 @@ test('observe reports REST/world/interaction/dispatch events, isolates observer 
 		expect(events.some(e => e.type === 'rest' && e.phase === 'settled')).toBe(true);
 		unsubscribeBad();
 
+		const counted: MockBotEvent[] = [];
+		const unsubscribeCounted = bot.observe(event => counted.push(event));
+		await bot.client.messages.write('observed-channel', { content: 'second' });
+		const count = counted.length;
+		expect(count).toBeGreaterThan(0);
+		const othersBefore = events.length;
+		unsubscribeCounted();
+		await bot.client.messages.write('observed-channel', { content: 'third' });
+		expect(counted).toHaveLength(count);
+		expect(events.length).toBeGreaterThan(othersBefore);
+
 		await bot.slash({ name: 'lab-collect' });
 		expect(bot.pendingInteractions().collectors).toMatchObject([{ kind: 'run', customIds: ['lab-choice'] }]);
 		stopCollector?.();
@@ -332,10 +343,6 @@ test('observe reports REST/world/interaction/dispatch events, isolates observer 
 		await bot.close();
 		expect(bot.pendingInteractions().collectors).toEqual([]);
 		expect(collectorChanges).toEqual(['opened', 'closed', 'opened', 'closed', 'opened', 'closed']);
-
-		const beforeUnsub = events.length;
-		unsubscribe();
-		expect(events).toHaveLength(beforeUnsub);
 	} finally {
 		unsubscribeBad();
 		unsubscribe();
@@ -411,7 +418,13 @@ test('pending modals track opening identity across collectors, returned handlers
 			);
 			const agreed = await tos.createComponentCollector().waitFor('agree-tos');
 			if (!agreed) return;
-			await agreed.modal(makeModal('tos-details', 'name', 'joined'));
+			await agreed.modal(
+				makeModal('tos-details', 'name', 'joined').run(async submit => {
+					if (!submit) return;
+					await submit.write({ content: 'joined', flags: MessageFlags.Ephemeral });
+					await submit.followup({ content: 'welcome', flags: MessageFlags.Ephemeral });
+				}),
+			);
 		}
 	}
 
@@ -457,13 +470,24 @@ test('pending modals track opening identity across collectors, returned handlers
 		.slice(before)
 		.find(a => (a.body as { type?: number } | undefined)?.type === 9);
 	const tosCallbackId = tosCallback?.route.match(/^\/interactions\/([^/]+)\//)?.[1];
-	expect(bot.pendingInteractions().modals[0]).toMatchObject({
+	expect(tosCallbackId).toBeTruthy();
+	expect(bot.pendingInteractions().collectors).toEqual([]);
+	const [tosPending] = bot.pendingInteractions().modals;
+	expect(tosPending).toMatchObject({
 		userId: actor.user.id,
 		interactionId: tosCallbackId,
 		customId: 'tos-details',
 		source: { messageId: tos?.id, customId: 'agree-tos' },
 	});
-	expect(await bot.submitModal('tos-details', { name: 'Alice' }, target)).toMatchObject({ content: 'joined' });
+	expect(tosPending.payload).toEqual((tosCallback?.body as { data?: unknown } | undefined)?.data);
+	await bot.submitModal('tos-details', { name: 'Alice' }, target);
+	expect(bot.pendingInteractions().modals).toEqual([]);
+	const tosOwner = bot.conversation({ userId: actor.user.id, channelId: channel.id });
+	expect(tosOwner.messages.filter(message => message.visibility === 'ephemeral')).toMatchObject([
+		{ ownerId: actor.user.id, payload: { content: 'joined' } },
+		{ ownerId: actor.user.id, payload: { content: 'welcome' } },
+	]);
+	expect(tosOwner.diagnostics.some(diagnostic => diagnostic.startsWith('ephemeral-owner-unknown'))).toBe(false);
 
 	// Raw opener completing can be replaced by a session dispatch, and reset clears pending modals
 	const rawOpener = bot

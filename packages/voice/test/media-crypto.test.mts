@@ -50,6 +50,15 @@ describe('voice media encryption', () => {
 			const packet = packetizer.createPacket(frame, 960);
 			expect(packet.subarray(0, 12)).toEqual(Uint8Array.of(0x80, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42));
 			expect(packet.subarray(-4)).toEqual(Uint8Array.of(0, 0, 0, 1));
+			// Open the wire bytes with the raw AEAD, independent of the depacketizer, to pin the nonce layout
+			const nonce = new Uint8Array(mode === 'aead_aes256_gcm_rtpsize' ? 12 : 24);
+			nonce.set(packet.subarray(-4));
+			const encrypted = packet.subarray(12, -4);
+			const decrypted =
+				mode === 'aead_aes256_gcm_rtpsize'
+					? provider.aesGcmOpen(secretKey, nonce, packet.subarray(0, 12), encrypted)
+					: provider.xchacha20Poly1305Open(secretKey, nonce, packet.subarray(0, 12), encrypted);
+			expect(decrypted).toEqual(frame);
 			expect(depacketizer.openPacket(packet)).toMatchObject({
 				sequence: 0,
 				timestamp: 0,

@@ -48,6 +48,9 @@ describe('Voice Gateway protocol', () => {
 		expect(selectVoiceTransportEncryptionMode(['aead_xchacha20_poly1305_rtpsize', 'aead_aes256_gcm_rtpsize'])).toBe(
 			'aead_aes256_gcm_rtpsize',
 		);
+		expect(selectVoiceTransportEncryptionMode(['aead_xchacha20_poly1305_rtpsize'])).toBe(
+			'aead_xchacha20_poly1305_rtpsize',
+		);
 		expect(() => selectVoiceTransportEncryptionMode(['xsalsa20_poly1305'])).toThrowError(
 			expect.objectContaining({ code: 'VOICE_PROTOCOL_ERROR' }),
 		);

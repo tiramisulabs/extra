@@ -204,6 +204,11 @@ describe('REST instrumentation', () => {
 			const observer = getObserver()!;
 			const headers = (values: Record<string, string>) => ({ get: (name: string) => values[name] ?? null });
 
+			await observer.onRequest!(requestPayload({ method: 'POST', url: '/channels/1/messages' }));
+			await observer.onFail!(
+				failPayload({ method: 'POST', url: '/channels/1/messages', error: new Error('network down') }),
+			);
+
 			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/0' }));
 			await observer.onFail!(
 				failPayload({
@@ -242,16 +247,32 @@ describe('REST instrumentation', () => {
 			);
 			cleanup();
 
-			const [notFound, ok, limited, retried] = exporter.getFinishedSpans();
+			const [network, notFound, ok, limited, retried] = exporter.getFinishedSpans();
+			assert.equal(network.name, 'POST /channels/{channel_id}/messages');
+			assert.equal(network.kind, SpanKind.CLIENT);
+			assert.equal(network.status.code, SpanStatusCode.ERROR);
+			assert.equal(network.attributes['error.type'], 'Error');
+			assert.equal(network.attributes['http.response.status_code'], undefined);
+			assert.ok(network.events.some(e => e.name === 'exception'));
+			assertNoSensitiveAttributes(network.attributes as Record<string, unknown>);
+
+			const exception = notFound.events.find(event => event.name === 'exception');
 			assert.equal(notFound.attributes['http.response.status_code'], 404);
+			assert.equal(notFound.attributes['error.type'], '404');
 			assert.equal(notFound.attributes['discord.error.code'], 10013);
 			assert.equal(notFound.status.code, SpanStatusCode.ERROR);
 			assert.equal(notFound.status.message, 'Unknown User');
+			// The original error is recorded, so OTel reports Seyfert's structured code.
+			// Discord's own message stays on the span status.
+			assert.equal(exception?.attributes?.['exception.type'], 'API_Not Found_10013');
+			assert.ok(exception?.attributes?.['exception.stacktrace']);
 			assert.ok(!JSON.stringify(notFound.events).includes('SUPER_SECRET_WEBHOOK_TOKEN'));
 
 			assert.equal(ok.attributes['discord.ratelimit.bucket'], 'abcd1234');
 			assert.equal(ok.attributes['discord.ratelimit.scope'], undefined);
+			assert.equal(limited.attributes['http.response.status_code'], 429);
 			assert.equal(limited.attributes['seyfert.rest.ratelimited'], true);
+			assert.equal(limited.status.code, SpanStatusCode.ERROR);
 			assert.equal(limited.attributes['discord.ratelimit.scope'], 'shared');
 			assert.deepEqual(limited.attributes['http.response.header.retry-after'], ['1.5']);
 			assert.equal(retried.attributes['http.response.status_code'], 200);
@@ -335,8 +356,15 @@ describe('REST instrumentation', () => {
 
 			assert.equal(isDisposed(), true);
 			assert.deepEqual(sources[0], { kind: 'rest', method: 'POST', path: '/webhooks/123/REDACTED' });
-			assert.equal(exporter.getFinishedSpans().length, 1);
+			const [webhookSpan, ...otherSpans] = exporter.getFinishedSpans();
+			assert.equal(otherSpans.length, 0);
+			assert.equal(webhookSpan.attributes['url.path'], '/webhooks/123/REDACTED');
+			assert.equal(webhookSpan.attributes['url.template'], '/webhooks/{webhook_id}/{token}');
+			assertNoSensitiveAttributes(webhookSpan.attributes as Record<string, unknown>);
+			assert.equal(recorded[0]['http.request.method'], 'POST');
 			assert.equal(recorded[0]['url.template'], '/webhooks/{webhook_id}/{token}');
+			assert.equal(recorded[0]['http.response.status_code'], 204);
+			assert.equal(recorded[0]['seyfert.error'], false);
 			assertNoSensitiveAttributes(recorded[0]);
 
 			// Metrics without tracing + missing rest.observe no-op
@@ -353,6 +381,10 @@ describe('REST instrumentation', () => {
 			);
 			c2();
 			assert.equal(recorded.length, 1);
+			assert.equal(recorded[0]['http.request.method'], 'GET');
+			assert.equal(recorded[0]['url.template'], '/gateway/bot');
+			assert.equal(recorded[0]['http.response.status_code'], 200);
+			assert.equal(recorded[0]['seyfert.error'], false);
 			assert.equal(exporter.getFinishedSpans().length, 0);
 
 			instrumentRest(

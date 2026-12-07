@@ -201,6 +201,12 @@ describe('VoiceManager', () => {
 		expect(harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE })).toBe(first);
 		const connection = harness.manager.connections.get(GUILD_ID)!;
 		expect(connection.channelId).toBeNull();
+		expect(harness.sent).toEqual([
+			{
+				op: GatewayOpcodes.VoiceStateUpdate,
+				d: { guild_id: GUILD_ID, channel_id: CHANNEL_ONE, self_mute: false, self_deaf: true },
+			},
+		]);
 		expect('set' in harness.manager.connections).toBe(false);
 
 		const serverPacket = voiceServerPacket('token-before-mutation');
@@ -270,6 +276,10 @@ describe('VoiceManager', () => {
 		await expect(mismatch).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
 
 		const updated = connection.setSelfState({ selfMute: true });
+		expect(harness.sent.at(-1)).toEqual({
+			op: GatewayOpcodes.VoiceStateUpdate,
+			d: { guild_id: GUILD_ID, channel_id: CHANNEL_TWO, self_mute: true, self_deaf: true },
+		});
 		harness.manager.enqueueGatewayDispatch(
 			voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two', selfMute: true, selfDeaf: true }),
 			0,
@@ -536,8 +546,15 @@ describe('VoiceManager', () => {
 		const disconnected = h1.manager.disconnect(GUILD_ID);
 		expect(h1.manager.connections.get(GUILD_ID)?.state).toMatchObject({ status: 'disconnecting', confirmed: null });
 		await expect(connecting).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
+		await flushGatewayWork();
 		h1.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
 		await flushGatewayWork();
+		// Discord confirming the join while disconnecting must re-send the leave, not adopt the channel
+		expect(h1.manager.connections.get(GUILD_ID)?.state).toMatchObject({
+			status: 'disconnecting',
+			confirmed: { channelId: CHANNEL_ONE },
+		});
+		expect(h1.sent.filter(payload => payload.d.channel_id === null).length).toBeGreaterThanOrEqual(2);
 		h1.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
 		await flushGatewayWork();
 		await expect(disconnected).resolves.toBeUndefined();
@@ -638,6 +655,15 @@ describe('VoiceManager', () => {
 			code: 'VOICE_INVALID_ARGUMENT',
 			metadata: { reason: 'self-verification' },
 		});
+
+		const untypedCause = new Error('participant left during verification');
+		transport.getVerificationCode.mockRejectedValueOnce(untypedCause);
+		const untypedFail = await connection.getVerificationCode(OTHER_ID).catch(e => e);
+		expect(untypedFail).toMatchObject({
+			code: 'VOICE_VERIFICATION_UNAVAILABLE',
+			metadata: { guildId: GUILD_ID, userId: OTHER_ID, status: 'ready', reason: 'derivation_failed' },
+		});
+		expect(untypedFail.cause).toBe(untypedCause);
 
 		for (const reason of ['participant_not_present', 'participant_changed'] as const) {
 			transport.getVerificationCode.mockRejectedValueOnce(

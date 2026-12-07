@@ -310,6 +310,7 @@ describe('VoiceGatewayTransport', () => {
 			});
 			const frame = Uint8Array.of(1, 2, 3);
 			harness.udpSockets[0].message(packetizer.createPacket(frame, 960));
+			expect(harness.daveSessions[0].receivedAudioFrames).toEqual([{ userId, frame }]);
 			expect(harness.audioPackets).toEqual([{ userId, opus: frame, sequence: 0, timestamp: 0, ssrc: 99 }]);
 
 			const tampered = packetizer.createPacket(frame, 960);

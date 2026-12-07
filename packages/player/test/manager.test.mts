@@ -124,6 +124,28 @@ describe('PlayerManager', () => {
 		await flushWork();
 		expect(guildPlayer.state.status).not.toBe('playing');
 		await manager.close();
+
+		// A player still waiting on voice keeps its queued work and starts it on the rebound connection
+		const waitingManager = PlayerManager.create({ providers: [provider] });
+		const connecting = createVoiceConnection({
+			status: 'connecting',
+			confirmed: null,
+			target: { channelId: CHANNEL_ID, selfMute: false, selfDeaf: true },
+		});
+		const waitingPlayer = waitingManager.create(connecting.connection);
+		const queued = await waitingPlayer.enqueue(createTrack());
+		expect(waitingPlayer.state).toEqual({ status: 'waiting', reason: 'voice-unavailable' });
+
+		connecting.setState(destroyedState());
+		const rebound = createVoiceConnection();
+		expect(waitingManager.create(rebound.connection)).toBe(waitingPlayer);
+		const immediate = await waitingPlayer.enqueue(createTrack('custom', 'immediate'));
+		await flushWork();
+		expect(waitingPlayer.current).toBe(queued);
+		expect(waitingPlayer.queue).toEqual([immediate]);
+		expect(rebound.play).toHaveBeenCalledOnce();
+		expect(connecting.play).not.toHaveBeenCalled();
+		await waitingManager.close();
 	});
 
 	test('isolates sync/async Seyfert event and logger failures and logs post-enqueue media failures', async () => {

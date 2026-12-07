@@ -157,10 +157,13 @@ describe('middlewares, error hooks, and lifecycle', () => {
 		try {
 			const pluginRes = await bot.slash({ name: 'plugin-broken-video', guildId: guild.id, channel, user: actor.user });
 			expect(pluginRes.error).toBeInstanceOf(Error);
+			expect(bot.restCalls(Routes.createMessage)).toHaveLength(1);
 
 			const dirRes = await bot.slash({ name: 'dir-broken-video', guildId: guild.id, channel, user: actor.user });
 			expect(dirRes.error).toBeInstanceOf(Error);
-			expect(bot.restCalls(Routes.createMessage).every(c => c.error instanceof Error)).toBe(true);
+			const created = bot.restCalls(Routes.createMessage);
+			expect(created).toHaveLength(2);
+			expect(created.every(c => c.error instanceof Error)).toBe(true);
 			expect(logs.flat().some(value => String(value).includes('FATAL'))).toBe(false);
 		} finally {
 			await bot.close();

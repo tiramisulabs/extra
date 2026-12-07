@@ -353,6 +353,7 @@ describe('GuildPlayer', () => {
 		await flushWork();
 		expect(syncFailure.player.current?.track.identifier).toBe('next');
 		expect(trackEndReasons(syncFailure.events)).toEqual(['load-failed']);
+		expect(syncFailure.events.filter(event => event.name === 'playerTrackError')).toHaveLength(1);
 
 		for (const operation of ['voice-loss', 'stop', 'destroy'] as const) {
 			const deferred = Promise.withResolvers<MediaResource>();
@@ -375,6 +376,10 @@ describe('GuildPlayer', () => {
 			deferred.resolve(stale);
 			await flushWork();
 			expect(stale.close).toHaveBeenCalledOnce();
+			if (operation === 'voice-loss') {
+				expect(harness.player.current).toBeNull();
+				expect(trackEndReasons(harness.events)).toEqual(['connection-unavailable']);
+			}
 		}
 	});
 
@@ -388,6 +393,9 @@ describe('GuildPlayer', () => {
 		expect(clean.playbacks[0]!.stop).toHaveBeenCalledOnce();
 		expect(clean.destroyed).toHaveBeenCalledExactlyOnceWith(clean.player);
 		expect(clean.events.filter(event => event.name === 'playerQueueEnd')).toHaveLength(0);
+		const ended = clean.events.find(event => event.name === 'playerTrackEnd');
+		expect(ended?.state).toEqual({ status: 'destroyed' });
+		expect(ended?.current).toBeNull();
 		await expect(clean.player.enqueue(track('later'))).rejects.toMatchObject({ code: 'PLAYER_DESTROYED' });
 
 		const failing = createHarness();

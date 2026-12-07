@@ -113,6 +113,10 @@ describe('emit, event builders, and world bridge', () => {
 				roles: ['r1'],
 				nick: 'Ghost',
 			});
+			await expect(Promise.resolve(bot.client.cache.members?.raw('ghost-member', guild.id))).resolves.toMatchObject({
+				roles: ['r1'],
+				nick: 'Ghost',
+			});
 
 			const user = apiUser({ id: 'rejoined-member' });
 			await bot.emit(
@@ -134,6 +138,10 @@ describe('emit, event builders, and world bridge', () => {
 			const replaced = bot.world.query.member({ guildId: guild.id, userId: user.id });
 			expect(replaced).toMatchObject({ nick: 'New', roles: ['new-role'] });
 			expect(replaced?.communicationDisabledUntil).toBeUndefined();
+			await expect(Promise.resolve(bot.client.cache.members?.raw(user.id, guild.id))).resolves.toMatchObject({
+				nick: 'New',
+				roles: ['new-role'],
+			});
 
 			await bot.emit(
 				'GUILD_MEMBER_UPDATE',

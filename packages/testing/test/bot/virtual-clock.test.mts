@@ -781,18 +781,22 @@ describe('virtual clock', () => {
 		try {
 			const confirmFlow = bot.actor({ session: false }).slash({ name: 'confirmflow' });
 			await confirmFlow.untilComponent('confirm');
+			expect(events).toEqual([]);
 			await bot.advanceTime(20_000, confirmFlow);
+			// onStop fired; a bare waitFor stays unresolved on a collector-level timeout, so nothing after it ran.
 			expect(events).toEqual(['timeout:timeout']);
 
 			const modalFlow = bot
 				.actor({ session: false })
 				.clickButton('open-waitfor', { user: apiUser({ id: '888' }), allowSyntheticSource: true });
 			await modalFlow.untilModal();
+			expect(events).toEqual(['timeout:timeout']);
 			await bot.advanceTime(30_000, modalFlow);
 			await modalFlow;
 			expect(events).toEqual(['timeout:timeout', 'modal:timed-out']);
 
 			await bot.slash({ name: 'idlecollector' });
+			expect(events).toEqual(['timeout:timeout', 'modal:timed-out']);
 			await bot.advanceTime(60_000);
 			expect(events).toEqual(['timeout:timeout', 'modal:timed-out', 'idle:idle']);
 		} finally {

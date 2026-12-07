@@ -220,4 +220,33 @@ describe('dispatch, collector, and click DX', () => {
 			await bot.close();
 		}
 	});
+
+	test('unscoped settle() exhaustion diagnostics redact interaction tokens', async () => {
+		const secretToken = 'SUPER-SECRET-TOKEN';
+		const secretRoute = `/interactions/diagnostic-interaction/${secretToken}/callback` as const;
+		const bot = await createMockBot({});
+		let release!: (value: { ok: true }) => void;
+		bot.rest.intercept(
+			'POST',
+			secretRoute,
+			() =>
+				new Promise(resolve => {
+					release = resolve;
+				}),
+		);
+		const retained = bot.rest.request('POST', secretRoute);
+
+		try {
+			const error = await bot.settle().catch(cause => cause);
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).cause).toBeUndefined();
+			const diagnostic = (error as Error).message;
+			expect(diagnostic).not.toContain(secretToken);
+			expect(diagnostic).toContain('POST /interactions/diagnostic-interaction/:token/callback');
+		} finally {
+			release({ ok: true });
+			await retained;
+			await bot.close();
+		}
+	});
 });

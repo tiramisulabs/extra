@@ -322,8 +322,11 @@ describe('CooldownManager — custom target resolver, shared groups, and targets
 			makeCommand({ name: 'ban', cooldown: { type: 'user', interval: 1_000, group: 'mod' } }),
 			makeCommand({ name: 'kick', cooldown: { type: 'user', interval: 1_000, group: 'mod' } }),
 			makeCommand({ name: 'broadcast', cooldown: { type: 'global', interval: 1_000 } }),
+			makeCommand({ name: 'untyped', cooldown: { interval: 1_000 } }),
 		]);
 		const manager = new CooldownManager(client);
+
+		assert.equal((await manager.consume({ name: 'untyped', target: 'u1' }))?.key, 'untyped:user:u1');
 
 		const ban = await manager.consume({ name: 'ban', target: 'u1' });
 		const kick = await manager.consume({ name: 'kick', target: 'u1' });
@@ -443,22 +446,35 @@ describe('CooldownManager — atomic storage', () => {
 			await manager.reset({ name: 'dotted', target: 'tenant.example' });
 			assert.equal(await adapter.contains('cooldowns', dottedId), false);
 
-			const [seconds, microseconds] = (await adapter.client.sendCommand(['TIME'])) as [string, string];
-			const observedAt = Number(seconds) * 1_000 + Math.floor(Number(microseconds) / 1_000);
+			const serverTime = async () => {
+				const [seconds, microseconds] = (await adapter.client.sendCommand(['TIME'])) as [string, string];
+				return Number(seconds) * 1_000 + Math.floor(Number(microseconds) / 1_000);
+			};
+			const observedAt = await serverTime();
 			for (const [index, bucket] of [
 				{ lastDrip: Number.MAX_SAFE_INTEGER, remaining: 0 },
+				{ lastDrip: Number.MAX_SAFE_INTEGER + 1, remaining: 0 },
 				{ lastDrip: observedAt, remaining: 1.5 },
 				{ lastDrip: observedAt, remaining: -1 },
 				{ lastDrip: observedAt, remaining: 3 },
 			].entries()) {
 				const target = `corrupt-${index}`;
 				const id = `ping:user:${target}`;
-				await adapter.set(`cooldowns.${id}`, { interval, ...bucket }, ['cooldowns', id]);
+				const key = `cooldowns.${id}`;
+				await adapter.set(key, { interval, ...bucket }, ['cooldowns', id]);
+				const before = await serverTime();
 				const result = await manager.consume({ name: 'ping', target });
-				const stored = (await adapter.get(`cooldowns.${id}`)) as CooldownData;
+				const after = await serverTime();
+				const stored = (await adapter.get(key)) as CooldownData;
 				assert.ok(result?.allowed);
+				assert.equal(result.remainingUses, 1);
+				assert.equal(stored.interval, interval);
 				assert.equal(stored.remaining, 1);
+				assert.isAtLeast(stored.lastDrip, before);
+				assert.isAtMost(stored.lastDrip, after);
 				assert.equal(result.retryAfter.getTime(), stored.lastDrip);
+				assert.equal(await adapter.contains('cooldowns', id), true);
+				assert.equal(await adapter.client.hGet(`${adapter.namespace}:relationships:owners`, key), key);
 			}
 		} finally {
 			await adapter.flush();

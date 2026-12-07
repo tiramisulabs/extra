@@ -76,6 +76,12 @@ describe('VoiceAudioTransmission', () => {
 		await vi.advanceTimersByTimeAsync(200);
 		expect(transmission.playback.playedDurationMs).toBe(20);
 		expect(harness.speaking.at(-1)).toEqual({ value: false, at: 120 });
+		let completed = false;
+		void transmission.playback.done.then(() => {
+			completed = true;
+		});
+		await flushWork();
+		expect(completed).toBe(false);
 
 		nextPacket.resolve(OPUS_SILENCE_FRAME);
 		await flushWork();

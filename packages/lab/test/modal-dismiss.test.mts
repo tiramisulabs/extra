@@ -85,7 +85,6 @@ test('closing, trigger reopening, reused customId isolation, and submit keep mod
 		expect((await modal(session))?.interactionId).not.toBe(first?.interactionId);
 		await session.reset();
 		expect((await session.inspect()).pending).toMatchObject({ modals: [] });
-		expect((await session.inspect()).local).toEqual({ dismissed: {} });
 	} finally {
 		await session.dispose();
 	}
@@ -112,6 +111,13 @@ test('slash opener matches channel/subcommand/options and modal timeout permits 
 		])
 			await expect(session.act(different)).rejects.toThrow('unfinished form “Support form”');
 		const first = await modal(session);
+		expect(first?.source).toMatchObject({
+			channelId: (await session.describe()).refs.channel,
+			commandName: 'support',
+			subcommand: 'form',
+			options: { topic: 'a' },
+		});
+		expect(first?.source?.group).toBeUndefined();
 		expect(await session.act(command)).toMatchObject({ dispatchIds: [], summary: 'modal reopened' });
 		expect(await modal(session)).toMatchObject({ interactionId: first?.interactionId, closed: false });
 		await session.act({
@@ -193,6 +199,10 @@ test('dismiss is owner-local, rejects double dismiss, excludes locate, and repla
 		]);
 		expect(checkpoint.actions[3]).toMatchObject({ source: { sequence: aliceMessages[0].sequence } });
 		expect(checkpoint.actions[3]).not.toHaveProperty('source.messageRef');
+		// Reset must clear the dismissals recorded above, so the empty map is not vacuous.
+		expect((await session.inspect()).local?.dismissed.alice).toHaveLength(2);
+		await session.reset();
+		expect((await session.inspect()).local).toEqual({ dismissed: {} });
 	} finally {
 		await session.dispose();
 	}

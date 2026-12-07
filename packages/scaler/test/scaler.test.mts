@@ -458,6 +458,28 @@ describe('SeyfertScaler', () => {
 		);
 		await fullScaler.stop(false);
 
+		const partialMaster = new FakeMaster();
+		partialMaster.hostMap.set('a', host('a', [], 2));
+		partialMaster.hostMap.set('b', host('b'));
+		const partialScaler = new SeyfertScaler({
+			master: partialMaster,
+			workers,
+			createLaunch,
+			placementStrategy: 'fill-first',
+			startupTimeoutMs: 1_000,
+		});
+		await partialScaler.start();
+		partialMaster.disconnect('a');
+		await vi.waitFor(
+			() => expect([...partialScaler.assignments.values()].every(a => a.state === 'unassigned')).toBe(true),
+			fastWait,
+		);
+		const partialError = await partialScaler.reconcile().catch(error => error);
+		expect(partialError).toBeInstanceOf(AggregateError);
+		expect(partialError.errors).toHaveLength(1);
+		expect([...partialScaler.assignments.values()].filter(a => a.state === 'routed')).toHaveLength(1);
+		await partialScaler.stop(false);
+
 		const replanMaster = new RejectingNextLaunchMaster();
 		replanMaster.hostMap.set('a', host('a', [], 2));
 		replanMaster.hostMap.set('b', host('b'));

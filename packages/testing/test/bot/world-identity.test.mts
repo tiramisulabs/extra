@@ -237,6 +237,16 @@ describe('default dispatch identity and actor binding', () => {
 		const guild = world.registerGuild({ id: 'fixture-guild' });
 		world.registerMember(guild.id, { user: richUser({ id: 'fixture-user' }) as unknown as ApiUser });
 
-		await expect(createMockBot({ world })).rejects.toThrow(/apiUser[\s\S]*mockCommandContext|could not be cloned/);
+		const error = await createMockBot({ world }).then(
+			() => undefined,
+			(reason: unknown) => reason,
+		);
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		// Each part is asserted alone so Node's raw DataCloneError ("could not be cloned") cannot satisfy it.
+		expect(message).toMatch(/apiUser/);
+		expect(message).toMatch(/mockCommandContext/);
+		// the underlying cause is preserved, not swallowed
+		expect(message).toMatch(/could not be cloned/);
 	});
 });

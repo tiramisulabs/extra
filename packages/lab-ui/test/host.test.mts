@@ -75,6 +75,17 @@ async function hostedHost(
 	return { host, origin };
 }
 
+/** freePort() releases the port before the host listens, so retry when another test grabs it in between. */
+async function hostedHostOnFreePort(revision: string, hosted: Partial<HostedOptions> = {}) {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await hostedHost(await freePort(), revision, hosted);
+		} catch (error) {
+			if (attempt >= 5 || (error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+		}
+	}
+}
+
 function waitFor(
 	client: HostClient,
 	check: (snapshot: LabSnapshot) => boolean,
@@ -134,6 +145,15 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 				item => item.payload.content === 'Panel',
 			)?.id;
 			assert.ok(messageId);
+			await client.act({
+				kind: 'user',
+				actor: 'alice',
+				verb: 'click',
+				customId: 'open',
+				source: { channel: 'channel', messageRef: messageId, customId: 'open' },
+			});
+			assert.equal(snapshots.at(-1)?.inspector.actions.at(-1)?.label, 'alice · click open');
+			assert.ok(snapshots.at(-1)?.inspector.actions.some(item => item.label === 'alice · slash /support open'));
 
 			// Reloading in a fresh tab adopts the running session.
 			const reloaded = await new HostClient(host.url).connect();
@@ -219,6 +239,9 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 				s.pending.modals.some(item => item.customId === 'answer' && item.closed),
 			);
 			assert.ok(closed.closedModals?.includes(opened.interactionId));
+			await waitFor(client, s =>
+				s.inspector.actions.some(item => item.kind === 'local' && item.label === 'alice · closeModal'),
+			);
 			await clickFirst();
 			const reopened = await client.connect();
 			const modal = reopened.pending.modals.find(item => item.customId === 'answer');
@@ -250,6 +273,7 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 				reloaded.conversations[`alice:${channelId}`].messages.some(item => item.id === privatePanel.id),
 				false,
 			);
+			assert.deepEqual(reloaded.rawInspect?.local?.dismissed.alice, [privatePanel.id]);
 
 			// Checkpoint records sequence-based sources (never ephemeral messageRef) and replays cleanly.
 			const checkpoint = await client.saveCheckpoint('ui-replay', [
@@ -261,6 +285,12 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 			assert.equal(selected.source.sequence, panels[1].sequence);
 			assert.equal(selected.source.messageRef, undefined);
 			await client.replayCheckpoint('ui-replay');
+
+			// A new run starts with nothing dismissed or closed.
+			await client.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
+			const fresh = await client.connect();
+			assert.deepEqual(fresh.closedModals, []);
+			assert.deepEqual(fresh.rawInspect?.local, { dismissed: {} });
 		} finally {
 			await host.close();
 		}
@@ -287,8 +317,8 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 			});
 			const stale = (await client.connect()).pending.modals.find(item => item.customId === 'short-answer');
 			assert.ok(stale);
-			// The fixture modal times out after 30 ms; wait just past that before closing.
-			await new Promise(done => setTimeout(done, 80));
+			// The fixture modal times out after 30 ms; leave a wide margin so a loaded host has expired it before closing.
+			await new Promise(done => setTimeout(done, 150));
 			client.closeModal('alice', 'short-answer');
 			assert.ok((await client.connect()).closedModals?.includes(stale.interactionId));
 			const settled = await waitFor(client, snapshot => Boolean(snapshot.error));
@@ -300,8 +330,8 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 		}
 	});
 
-	test('hosted browsers get isolated runs and expired runs end with a notice', async () => {
-		const { host, origin } = await hostedHost(await freePort(), '0123456789abcdef', { idleTtlMs: 350 });
+	test('hosted browsers get isolated runs and the catalogue needs none', async () => {
+		const { host, origin } = await hostedHostOnFreePort('0123456789abcdef');
 		try {
 			const tabA = browser(origin);
 			const tabB = browser(origin);
@@ -325,20 +355,33 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 			assert.deepEqual(await b.listCheckpoints(), []);
 			assert.equal(shortRevision('0123456789abcdef'), '0123456');
 			assert.equal(shortRevision('0123456789ab-dirty-00ff00ff'), '0123456-dirty-00ff00ff');
-
-			// Waiting past idleTtlMs + reaper interval expires the run cleanly and Start creates a fresh one.
-			await new Promise(done => setTimeout(done, 600));
-			await assert.rejects(a.act({ kind: 'user', actor: 'alice', verb: 'slash', command: 'flow', channel: 'channel' }));
-			const ended = await a.connect();
-			assert.equal(ended.session, undefined);
-			assert.equal(ended.notice, 'Run expired after inactivity.');
-			assert.deepEqual(ended.host?.run, { state: 'ended', reason: 'expired' });
-			await a.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
-			assert.ok((await a.connect()).session);
 		} finally {
 			await host.close();
 		}
 	});
+});
+
+// Kept out of the concurrent block: the idle-expiry timing must not compete with the other HTTP flows.
+test('an expired hosted run ends with a notice and Start creates a new one', async () => {
+	const { host, origin } = await hostedHostOnFreePort('rev-a', { idleTtlMs: 150 });
+	try {
+		const client = new HostClient(host.url, browser(origin));
+		await client.connect();
+		await client.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
+		await new Promise(done => setTimeout(done, 500));
+		await assert.rejects(
+			client.act({ kind: 'user', actor: 'alice', verb: 'slash', command: 'flow', channel: 'channel' }),
+		);
+		const ended = await client.connect();
+		assert.equal(ended.session, undefined);
+		assert.equal(ended.notice, 'Run expired after inactivity.');
+		assert.equal(ended.error, undefined);
+		assert.deepEqual(ended.host?.run, { state: 'ended', reason: 'expired' });
+		await client.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
+		assert.ok((await client.connect()).session);
+	} finally {
+		await host.close();
+	}
 });
 
 class FakeEventSource {
@@ -520,14 +563,33 @@ describe('HostClient EventSource lifecycle', () => {
 			live.splice(live.indexOf(second), 1);
 			const stopped = await waitFor(client, snapshot => snapshot.notice === 'The preview stopped.');
 			assert.equal(stopped.error, undefined);
-			await replace('ccccccc3333');
+			assert.equal(stopped.session, undefined);
+
+			// After a graceful shutdown the watcher finds the replacement host with its build and catalogue.
+			const third = await replace('ccccccc3333');
+			const redeployed = await waitFor(client, snapshot => /updated to ccccccc/.test(snapshot.notice ?? ''), 6000);
+			assert.equal(redeployed.notice, 'The preview was updated to ccccccc.');
+			assert.equal(redeployed.error, undefined);
+			assert.equal(redeployed.session, undefined);
+			assert.equal(redeployed.host?.build?.revision, 'ccccccc3333');
+			assert.deepEqual(
+				redeployed.project.scenarios.map(item => item.id),
+				['flow'],
+			);
+
+			// Start right after a redeploy, before the watcher runs, uses the replacement's catalogue.
 			await client.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
+			await third.close();
+			live.splice(live.indexOf(third), 1);
+			await waitFor(client, snapshot => snapshot.notice === 'The preview stopped.');
+			await replace('ddddddd4444', 'hosted.cjs');
+			await client.start({ scenarioId: 'hosted', params: {}, services: {} });
 			const current = await client.connect();
 			assert.ok(current.session);
-			assert.equal(current.host?.build?.revision, 'ccccccc3333');
+			assert.equal(current.host?.build?.revision, 'ddddddd4444');
 			assert.deepEqual(
 				current.project.scenarios.map(item => item.id),
-				['flow'],
+				['hosted'],
 			);
 		} finally {
 			unsubscribe();

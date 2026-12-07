@@ -75,7 +75,12 @@ test('modal fields, defaults, draft overrides, and multi-select validation rende
 	assert.doesNotMatch(html, /Unsupported/);
 	assert.match(html, /value="Prefilled"/);
 	assert.match(html, /id="reason-description"[^>]*>Why this needs review<\/p>/);
-	assert.match(html, /aria-haspopup="listbox"/);
+	// The select trigger lives inside the form, so it must not submit it.
+	const trigger = /<button\b[^>]*id="tags"[^>]*>/.exec(html)?.[0];
+	assert.ok(trigger);
+	assert.match(trigger, /type="button"/);
+	assert.match(trigger, /aria-haspopup="listbox"/);
+	assert.match(trigger, /aria-expanded="false"/);
 	assert.match(html, />One<\/span>/);
 	assert.match(html, /type="radio"[^>]*checked=""[^>]*value="a"/);
 	assert.match(html, /id="confirm"[^>]*type="checkbox"[^>]*checked=""/);
@@ -285,6 +290,7 @@ test('attachments and V2 media resolve inline without exposing spoilers or legac
 			embeds: [{ title: 'Hidden legacy embed' }],
 			attachments: [
 				{ id: 'image', filename: 'photo.png', url: 'https://cdn.discordapp.com/photo.png' },
+				{ id: 'report', filename: 'report.csv', url: 'https://cdn.discordapp.com/report.csv', size: 12 },
 				{ id: 'unexposed', filename: 'unexposed.txt', url: 'https://cdn.discordapp.com/unexposed.txt' },
 			],
 			components: [
@@ -294,6 +300,7 @@ test('attachments and V2 media resolve inline without exposing spoilers or legac
 					components: [
 						{ type: 10, content: 'Visible V2 content' },
 						{ type: 12, items: [{ media: { url: 'attachment://photo.png' }, description: 'Photo' }] },
+						{ type: 13, file: { url: 'attachment://report.csv' } },
 						{
 							type: 13,
 							id: 4,
@@ -310,8 +317,28 @@ test('attachments and V2 media resolve inline without exposing spoilers or legac
 	assert.match(v2Html, /src="https:\/\/cdn\.discordapp\.com\/photo.png"/);
 	assert.match(v2Html, /href="https:\/\/cdn\.discordapp\.com\/lab-parity.txt"/);
 	assert.match(v2Html, /44 bytes/);
+	// attachment:// V2 files resolve to their attachment once, at the component position only.
+	assert.match(v2Html, /href="https:\/\/cdn\.discordapp\.com\/report.csv"/);
+	assert.equal(v2Html.match(/report.csv<\/a>/g)?.length, 1);
 	assert.match(v2Html, /border-left-color:#123456/);
 	assert.doesNotMatch(v2Html, /Hidden legacy|unexposed.txt/);
+	assert.doesNotMatch(v2Html, /file-placeholder/);
+	assert.equal(
+		messageText({
+			flags: 32768,
+			attachments: [],
+			components: [
+				{
+					type: 13,
+					id: 4,
+					name: 'lab-parity.txt',
+					size: 44,
+					file: { url: 'https://cdn.discordapp.com/lab-parity.txt', attachment_id: 'file' },
+				},
+			],
+		}),
+		'lab-parity.txt',
+	);
 });
 
 test('entity select choices stay in the source guild and preserve allowed defaults', () => {

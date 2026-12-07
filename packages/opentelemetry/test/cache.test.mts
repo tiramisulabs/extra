@@ -122,10 +122,16 @@ describe('cache instrumentation', () => {
 			assert.equal(spans.length, 3);
 			assert.equal(spans[0].name, 'cache get user');
 			assert.equal(spans[0].kind, SpanKind.INTERNAL);
+			assert.equal(spans[0].attributes['seyfert.cache.op'], 'get');
+			assert.equal(spans[0].attributes['seyfert.cache.resource'], 'user');
 			assert.equal(spans[0].attributes['seyfert.cache.hit'], true);
 			assert.equal(spans[1].attributes['seyfert.cache.hit'], false);
 			assert.equal(spans[2].name, 'cache bulkGet emoji');
+			assert.equal(spans[2].attributes['seyfert.cache.op'], 'bulkGet');
+			// hit only applies to singular get
 			assert.equal(spans[2].attributes['seyfert.cache.hit'], undefined);
+			assert.equal(recorded[0]['seyfert.cache.op'], 'get');
+			assert.equal(recorded[0]['seyfert.cache.resource'], 'user');
 			assert.equal(recorded[0]['seyfert.cache.hit'], true);
 		});
 	});

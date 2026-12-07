@@ -296,10 +296,12 @@ describe('CacheIntegrityAdapter', () => {
 			const first = new CacheIntegrityAdapter(inner, MAX_AGE);
 			await first.bulkSet([
 				['guild.one', { id: 'one' }, ['guild', 'one']],
+				['guild.two', { id: 'two' }, ['guild', 'two']],
 				['guild.delayed', { id: 'delayed' }, ['guild', 'delayed']],
 			]);
 			const second = new CacheIntegrityAdapter(inner, MAX_AGE);
-			expect(await second.bulkGet(['guild.one'])).toEqual([{ id: 'one' }]);
+			expect(await second.get('guild.one')).toEqual({ id: 'one' });
+			expect(await second.bulkGet(['guild.two', 'guild.one'])).toEqual([{ id: 'two' }, { id: 'one' }]);
 
 			const gate = Promise.withResolvers<void>();
 			inner.getGate = gate.promise;

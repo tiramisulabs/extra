@@ -339,6 +339,9 @@ describe('logger plugin', () => {
 			await plugin.setup?.(client);
 			const rootLogger = client.commands.logger as RootLogger;
 			assert.equal(client.components.logger, rootLogger);
+			assert.equal(client.events.logger, rootLogger);
+			assert.equal(client.langs.logger, rootLogger);
+			assert.equal(client.cache.logger, rootLogger);
 			assert.equal(client.cache.__logger__, rootLogger);
 
 			if (!rejectFlush) {
@@ -358,6 +361,9 @@ describe('logger plugin', () => {
 			assert.equal(adapter.flushes, 1);
 			assert.equal(client.commands.logger, previousCommandsLogger);
 			assert.equal('logger' in client.components, false);
+			assert.equal('logger' in client.events, false);
+			assert.equal('logger' in client.langs, false);
+			assert.equal('logger' in client.cache, false);
 			assert.equal(client.cache.__logger__, previousCacheInternalLogger);
 			assert.equal((SeyfertLogger as unknown as { __callback?: unknown }).__callback, previousCustomizer);
 			assert.throws(() => useLogger(), /before the @slipher\/logger plugin is set up/);
@@ -409,7 +415,10 @@ describe('logger plugin', () => {
 			return 'done';
 		});
 		assert.equal(result, 'done');
+		assert.equal(secondAdapter.entries[2].data.kind, 'job');
+		assert.equal(secondAdapter.entries[2].data.jobId, 'job-1');
 		assert.equal(secondAdapter.entries[2].data.processed, 2);
+		assert.equal(secondAdapter.entries[2].data.outcome, 'success');
 
 		const boom = new Error('boom');
 		let thrown: unknown;
@@ -670,6 +679,14 @@ describe('logger adapters', () => {
 			message: 'Tohka is ready',
 			time: new Date('2026-05-29T10:00:00.000Z'),
 		});
+		await adapter.write({
+			bindings: { name: 'bot-service' },
+			data: { _source: 'seyfert:Gateway', durationMs: 3, kind: 'event', outcome: 'success', source: 'webhook' },
+			level: 'info',
+			message: 'BOT_READY completed',
+			shape: 'wide',
+			time: new Date('2026-05-29T10:00:01.000Z'),
+		});
 		await flushEvlogDrain();
 
 		const serialized = JSON.parse(JSON.stringify(events[0])) as Record<string, unknown>;
@@ -679,6 +696,7 @@ describe('logger adapters', () => {
 		assert.equal(events[1]!.source, 'seyfert:Gateway');
 		assert.equal(events[2]!.tag, 'tohka-bot');
 		assert.equal('name' in events[2]!, false);
+		assert.equal(events[3]!.source, 'seyfert:Gateway');
 
 		const configuredEvents: Array<Record<string, unknown>> = [];
 		const configured = evlogTransport({
@@ -739,14 +757,28 @@ describe('logger adapters', () => {
 			message: 'relaying upstream work',
 			time: new Date('2026-05-29T10:00:01.000Z'),
 		});
+		await adapter.write({
+			bindings: { name: 'bot-service' },
+			data: { _source: 'seyfert:Seyfert', span_id: spanId, trace_id: traceId },
+			level: 'info',
+			message: 'ready',
+			time: new Date('2026-05-29T10:00:02.000Z'),
+		});
 		await flushEvlogDrain();
 
-		assert.equal(events[0]!.service, 'bot-service');
-		assert.equal(events[0]!.traceId, traceId);
-		assert.equal(events[0]!.spanId, spanId);
-		assert.equal('trace_id' in events[0]!, false);
+		assert.equal(events.length, 3);
+		for (const event of [events[0]!, events[2]!]) {
+			assert.equal(event.service, 'bot-service');
+			assert.equal(event.source, 'seyfert:Seyfert');
+			assert.equal(event.traceId, traceId);
+			assert.equal(event.spanId, spanId);
+			assert.equal('trace_id' in event, false);
+			assert.equal('span_id' in event, false);
+		}
 		assert.equal(events[1]!.traceId, 'ffffffffffffffffffffffffffffffff');
 		assert.equal(events[1]!.spanId, 'aaaaaaaaaaaaaaaa');
+		assert.equal('trace_id' in events[1]!, false);
+		assert.equal('span_id' in events[1]!, false);
 	});
 });
 
@@ -768,6 +800,9 @@ describe('createLogger', () => {
 		assert.equal(adapter.entries[0].bindings.shardId, 1);
 		assert.equal(adapter.entries[0].bindings.bootError instanceof Error, false);
 		assert.equal((adapter.entries[0].bindings.bootError as { message: string }).message, 'boot failed');
+		assert.equal(adapter.entries[0].bindings.shardError instanceof Error, false);
+		assert.equal((adapter.entries[0].bindings.shardError as { message: string }).message, 'shard lost');
+		assert.equal(adapter.entries[0].data.arbitraryField instanceof Error, false);
 		assert.equal((adapter.entries[0].data.arbitraryField as { message: string }).message, 'connection closed');
 		assert.equal(adapter.entries[0].data.metadata, metadata);
 		assert.equal('name' in adapter.entries[1], false);

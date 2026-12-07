@@ -309,6 +309,8 @@ describe('interaction context scope and lifecycle', () => {
 			assert.ok(submit.events.some(e => e.name === 'seyfert.modal.submitted'));
 			assert.ok(submit.events.some(e => e.name === 'seyfert.button.presented'));
 			assert.equal(submit.attributes['seyfert.interaction.response_type'], 'reply');
+			assert.equal(typeof submit.attributes['seyfert.interaction.ack_latency_ms'], 'number');
+			assert.ok(submit.events.some(e => e.name === 'seyfert.interaction.acknowledged'));
 			assert.equal(submit.spanContext().traceId, command.spanContext().traceId);
 			assert.equal(submit.parentSpanContext?.spanId, run.spanContext().spanId);
 			assert.equal(work.parentSpanContext?.spanId, submit.spanContext().spanId);
@@ -320,6 +322,7 @@ describe('interaction context scope and lifecycle', () => {
 	test('installs defaults, nests Options/Middlewares/Run + subcommands + middleware spans, and closes early exits', async () => {
 		await withProvider(async exporter => {
 			const hooks: Record<string, (...args: never[]) => unknown> = {};
+			const installed: Record<string, Record<string, unknown>> = {};
 			const targets: string[] = [];
 			let transformer: ((instance: object, metadata: { kind: string }) => void) | undefined;
 			const plugin = opentelemetry({
@@ -330,17 +333,20 @@ describe('interaction context scope and lifecycle', () => {
 				commands: {
 					defaults(h: object) {
 						targets.push('commands');
+						installed.commands = h as Record<string, unknown>;
 						Object.assign(hooks, h);
 					},
 				},
 				components: {
-					defaults() {
+					defaults(h: object) {
 						targets.push('components');
+						installed.components = h as Record<string, unknown>;
 					},
 				},
 				modals: {
-					defaults() {
+					defaults(h: object) {
 						targets.push('modals');
+						installed.modals = h as Record<string, unknown>;
 					},
 				},
 				handlers: {
@@ -350,6 +356,21 @@ describe('interaction context scope and lifecycle', () => {
 				},
 			} as never);
 			assert.deepEqual(targets, ['commands', 'components', 'modals']);
+			const sharedHookKeys = [
+				'onBeforeMiddlewares',
+				'onAfterRun',
+				'onRunError',
+				'onMiddlewaresError',
+				'onInternalError',
+			];
+			for (const key of ['onBeforeOptions', 'onOptionsError', ...sharedHookKeys]) {
+				assert.equal(typeof installed.commands[key], 'function', `commands defaults missing ${key}`);
+			}
+			for (const target of ['components', 'modals']) {
+				for (const key of sharedHookKeys) {
+					assert.equal(typeof installed[target][key], 'function', `${target} defaults missing ${key}`);
+				}
+			}
 
 			const client = {
 				middlewares: {
@@ -413,7 +434,12 @@ describe('interaction context scope and lifecycle', () => {
 			assert.equal(mwDep.parentSpanContext?.spanId, mw.spanContext().spanId);
 			assert.equal(run.parentSpanContext?.spanId, root.spanContext().spanId);
 			assert.equal(runDep.parentSpanContext?.spanId, run.spanContext().spanId);
-			assert.ok(spans.some(s => s.name === 'command early-exit'));
+			const earlyRoot = spans.find(s => s.name === 'command early-exit')!;
+			assert.ok(earlyRoot);
+			assert.ok(
+				spans.some(s => s.name === 'Middlewares' && s.parentSpanContext?.spanId === earlyRoot.spanContext().spanId),
+				'root scope must end the Middlewares child left open by an early exit',
+			);
 		});
 	});
 

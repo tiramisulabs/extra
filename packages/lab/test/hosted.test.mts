@@ -413,6 +413,13 @@ test('ending rejects a parsed Start and checkpoint save, and close awaits dispos
 	expect(await readFile(marker, 'utf8')).toBe('disposed');
 });
 
+test('close aggregates disposal errors after ending all runs', async () => {
+	const host = await startHosted({ ...hostedOptions(life), env: { LAB_CLEANUP_FAIL: '1' } });
+	hosts.push(host);
+	await start(host, { scenario: { id: 'life', version: 1 } });
+	await expect(host.close()).rejects.toBeInstanceOf(AggregateError);
+});
+
 test('reaper and close surface disposal errors as AggregateError', async () => {
 	const host = await startHosted({
 		...hostedOptions(life),

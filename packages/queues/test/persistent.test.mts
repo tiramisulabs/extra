@@ -154,6 +154,17 @@ describe('persistent queues', () => {
 		const job = await queue.add('send', { email: 'hi@example.com' }, { attempts: 4, delay: '1s', id: 'job-1' });
 		await queue.add('send', { email: 'default-delay@example.com' });
 		assert.equal(job.id, 'job-1');
+		assert.deepEqual(fake.queues[0].options, {
+			connection: { host: '127.0.0.1', port: 6379 },
+			defaultJobOptions: { delay: 250, priority: 7, removeOnComplete: true },
+			prefix: 'slipher-test',
+			settings: { stalledInterval: 1_000 },
+		});
+		assert.deepEqual(fake.queueEvents[0].options, {
+			blockingTimeout: 1_000,
+			connection: { host: '127.0.0.1', port: 6379 },
+			prefix: 'slipher-test',
+		});
 		assert.deepEqual(fake.queues[0].adds[0].options, {
 			attempts: 4,
 			backoff: { delay: 5000, type: 'fixed' },
@@ -175,6 +186,16 @@ describe('persistent queues', () => {
 			'waiting-children': 8,
 		};
 		assert.deepEqual(await queue.counts(), { active: 5, completed: 6, delayed: 4, failed: 7, total: 36, waiting: 14 });
+		assert.deepEqual(fake.queues[0].countTypes[0], [
+			'waiting',
+			'prioritized',
+			'paused',
+			'waiting-children',
+			'delayed',
+			'active',
+			'completed',
+			'failed',
+		]);
 		await registry.close();
 
 		const invalidRegistry = createQueues({ driver: persistent({ bullmq: createFakeBullMQ().module }) });
@@ -224,7 +245,8 @@ describe('persistent queues', () => {
 		assert.deepEqual(workerEvents, ['worker:send:hi@example.com']);
 		assert.equal(receivedClient, client);
 
-		const completed = waitForEvent(registry.get('mail'), 'completed');
+		const queue = registry.get('mail');
+		const completed = waitForEvent(queue, 'completed');
 		fake.queueEvents[0].emit('completed', { jobId: 'job-1', returnvalue: 'queue:send:hi@example.com' });
 		const payload = await completed;
 		assert.equal(payload.job, undefined);
@@ -233,7 +255,8 @@ describe('persistent queues', () => {
 		assert.deepEqual(queueEvents, ['queue:send:hi@example.com']);
 
 		await registry.close();
-		await assertRejects(() => registry.get('mail').add('send', { email: 'after@example.com' }), /closed|stopped/);
+		assert.equal(fake.queues[0].closed, true);
+		await assertRejects(() => queue.add('send', { email: 'after@example.com' }), /closed|stopped/);
 	});
 
 	test('emits retrying only when BullMQ will retry and uses BullMQ resolved delay and runAt', async () => {

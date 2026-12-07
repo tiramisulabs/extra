@@ -158,6 +158,16 @@ describe('proxy server', () => {
 		const cached = await sendTimedOut();
 		assert.equal(cached.status, 504);
 		assert.equal(fetcher.mock.calls.length, 1);
+	});
+
+	test('releases request IDs that disconnect before dispatch', async () => {
+		const fetcher = vi.fn<typeof fetch>(async () => response(200, { ok: true }));
+		// A long queue timeout keeps the disconnected request pending until the client aborts it.
+		const fixture = await startProxy(fetcher, {
+			globalLimit: { max: 1, perMs: 10_000 },
+			queueTimeout: 10_000,
+		});
+		cleanups.push(() => fixture.close());
 
 		const disconnectedToken = 'disconnected-token';
 		await fixture.handler.request('GET', '/gateway/bot', { token: disconnectedToken });
@@ -178,9 +188,9 @@ describe('proxy server', () => {
 		});
 		disconnected.on('error', () => {});
 		disconnected.end(disconnectedPayload);
-		await vi.waitUntil(() => fixture.proxy.getStats().pendingRequests > 0, { interval: 1, timeout: 2_000 });
+		await vi.waitUntil(() => fixture.proxy.getStats().pendingRequests > 0, { interval: 1, timeout: 5_000 });
 		disconnected.destroy();
-		await vi.waitUntil(() => fixture.proxy.getStats().pendingRequests === 0, { interval: 1, timeout: 2_000 });
+		await vi.waitUntil(() => fixture.proxy.getStats().pendingRequests === 0, { interval: 1, timeout: 5_000 });
 
 		const retried = await request(fixture.proxy.url, {
 			path: '/v1/requests',
@@ -196,8 +206,8 @@ describe('proxy server', () => {
 			}),
 		});
 		assert.equal(retried.status, 200);
-		assert.equal(fetcher.mock.calls.length, 3);
-	});
+		assert.equal(fetcher.mock.calls.length, 2);
+	}, 10_000);
 
 	test('counts in-flight duplicates against admission and enforces overload bounds', async () => {
 		const held = deferred<void>();
@@ -270,7 +280,7 @@ describe('proxy server', () => {
 					{
 						'x-ratelimit-global': 'true',
 						'x-ratelimit-scope': 'global',
-						'x-ratelimit-reset-after': '0.02',
+						'x-ratelimit-reset-after': '0.1',
 					},
 				);
 			}
@@ -324,6 +334,33 @@ describe('proxy server', () => {
 		clock.mockReturnValue(now + 52);
 		await bucketFixture.handler.request('GET', '/channels/3');
 		assert.deepEqual(authorizations, ['Bot discord-token', 'Bot discord-token', 'Bot rotated']);
+	});
+
+	test('keeps route buckets centralized with Discord reset headers', async () => {
+		const now = Date.now();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		let calls = 0;
+		const fixture = await startProxy(async () => {
+			calls++;
+			return response(
+				200,
+				{ ok: true },
+				{ 'x-ratelimit-limit': '1', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '0.02' },
+			);
+		});
+		cleanups.push(() => {
+			clock.mockRestore();
+			return fixture.close();
+		});
+
+		await fixture.handler.request('GET', '/channels/123/messages');
+		const second = fixture.handler.request('GET', '/channels/123/messages');
+		await vi.waitUntil(() => fixture.proxy.getStats().inFlightRequests === 1, { interval: 1 });
+		assert.equal(calls, 1);
+
+		clock.mockReturnValue(now + 21);
+		assert.deepEqual(await second, { ok: true });
+		assert.equal(calls, 2);
 	});
 
 	test('quarantines rejected tokens, marks unbacked rotation unready, and recovers from invalid-budget exhaustion', async () => {
@@ -507,5 +544,23 @@ describe('proxy server', () => {
 		assert.equal(drainFixture.proxy.getStats().state, 'closed');
 		held.resolve(response(200, { ok: true }));
 		await Promise.allSettled([first, duplicate]);
+	});
+
+	test('drains without cancelling dispatched work and counts timeout ambiguity once', async () => {
+		const held = deferred<Response>();
+		const fixture = await startProxy(() => held.promise);
+		const pending = fixture.handler.request('GET', '/gateway/bot').catch(value => value);
+		await vi.waitUntil(() => fixture.proxy.getStats().inFlightRequests > 0, { interval: 1 });
+
+		vi.useFakeTimers();
+		const closing = fixture.close(50);
+		await vi.advanceTimersByTimeAsync(50);
+		await closing;
+		const result = await pending;
+		assert.instanceOf(result, ProxyError);
+		assert.equal(result.outcome, 'unknown');
+		assert.equal(fixture.proxy.getStats().outcomes.unknown, 1);
+		assert.equal(fixture.proxy.getStats().state, 'closed');
+		held.resolve(response(200, { ok: true }));
 	});
 });

@@ -114,6 +114,12 @@ describe('lazy command loading', () => {
 		await bot.close();
 	});
 
+	test('commandsDir without loadModule loads compiled commands through the real Seyfert loader', async () => {
+		// global-setup compiles test/fixtures/commands into test/.generated/fixtures so Seyfert's own import works.
+		await using bot = await createMockBot({ commandsDir: join(process.cwd(), 'test/.generated/fixtures/commands') });
+		await expect(bot.slash({ name: 'ping' })).resolves.toMatchObject({ content: 'pong' });
+	});
+
 	test('an unknown command still fails with the not-registered error after the fallback scan', async () => {
 		const bot = await createMockBot({ commandsDir: COMMANDS_DIR, loadModule: p => import(p) });
 		await expect(bot.slash({ name: 'does-not-exist' })).rejects.toThrow(/not registered/);

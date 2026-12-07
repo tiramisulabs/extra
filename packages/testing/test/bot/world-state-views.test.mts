@@ -160,9 +160,24 @@ describe('world state views and event bridges', () => {
 		}
 
 		await using bot = await createMockBot({ commands: [React], world });
-		expect(WORLD_EVENT_NAMES).toContain('MESSAGE_REACTION_ADD');
-		expect(WORLD_EVENT_NAMES).toContain('VOICE_STATE_UPDATE');
-		expect(WORLD_EVENT_NAMES).toContain('THREAD_CREATE');
+		expect([...WORLD_EVENT_NAMES].sort()).toEqual(
+			[
+				'CHANNEL_CREATE',
+				'CHANNEL_DELETE',
+				'GUILD_MEMBER_ADD',
+				'GUILD_MEMBER_REMOVE',
+				'GUILD_MEMBER_UPDATE',
+				'MESSAGE_CREATE',
+				'MESSAGE_DELETE',
+				'MESSAGE_REACTION_ADD',
+				'MESSAGE_REACTION_REMOVE',
+				'MESSAGE_REACTION_REMOVE_ALL',
+				'MESSAGE_REACTION_REMOVE_EMOJI',
+				'VOICE_STATE_UPDATE',
+				'THREAD_CREATE',
+				'THREAD_DELETE',
+			].sort(),
+		);
 
 		await bot.slash({ name: 'react', guildId: guild.id, channel, user: actor.user });
 		await bot.emit(

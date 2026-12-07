@@ -155,9 +155,13 @@ describe('world-mode existence enforcement', () => {
 			'/guilds/ghost-guild/threads/active',
 			'/guilds/ghost-guild/audit-logs',
 			'/guilds/ghost-guild/emojis',
+			'/guilds/ghost-guild/emojis/ghost-emoji',
 			'/guilds/ghost-guild/auto-moderation/rules',
+			'/guilds/ghost-guild/auto-moderation/rules/ghost-rule',
 			'/guilds/ghost-guild/stickers',
+			'/guilds/ghost-guild/stickers/ghost-sticker',
 			'/guilds/ghost-guild/scheduled-events',
+			'/guilds/ghost-guild/scheduled-events/ghost-event',
 			'/guilds/ghost-guild/templates',
 			'/guilds/ghost-guild/soundboard-sounds',
 		] as const) {
@@ -171,6 +175,14 @@ describe('world-mode existence enforcement', () => {
 			'/channels/ghost-channel/thread-members',
 		] as const) {
 			await expectDiscordError(bot.rest.request('GET', route), DiscordErrors.UnknownChannel);
+		}
+		for (const [method, route, body, error] of [
+			['PATCH', '/channels/ghost-channel/messages/ghost-message', { content: 'x' }, DiscordErrors.UnknownChannel],
+			['DELETE', '/channels/ghost-channel/messages/ghost-message', undefined, DiscordErrors.UnknownChannel],
+			['POST', '/channels/ghost-channel/webhooks', { name: 'logs' }, DiscordErrors.UnknownChannel],
+			['POST', '/guilds/ghost-guild/templates', { name: 'template' }, DiscordErrors.UnknownGuild],
+		] as const) {
+			await expectDiscordError(bot.rest.request(method, route, { body }), error);
 		}
 	});
 

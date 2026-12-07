@@ -137,6 +137,7 @@ describe('scheduler', () => {
 
 		assert.equal(croner.jobs[0]!.options.interval, 300);
 		assert.equal(croner.jobs[0]!.paused, true);
+		assert.equal(heartbeat.status, 'scheduled');
 		assert.equal(report.snapshot().timezone, 'America/Santo_Domingo');
 		assert.equal(reminder.intervalMs, 1_800_000);
 		assert.equal(daily.expression, '0 0 * * *');
@@ -147,6 +148,8 @@ describe('scheduler', () => {
 		assert.equal((await started).task.id, 'heartbeat');
 		assert.equal((await completed).result, 'ok');
 		assert.equal(heartbeat.runCount, 1);
+		assert.equal(heartbeat.status, 'completed');
+		assert.equal(heartbeat.lastRunAt instanceof Date, true);
 		assert.equal(heartbeat.nextRunAt?.toISOString(), '2026-05-29T10:05:00.000Z');
 		assert.equal(registry.get('heartbeat'), heartbeat);
 
@@ -181,6 +184,7 @@ describe('scheduler', () => {
 			await new Promise<void>(resolve => setImmediate(resolve));
 			assert.equal(payload.error, failure);
 			assert.equal(task.status, 'failed');
+			assert.equal(task.lastError, failure);
 			assert.equal(job!.isBusy(), false);
 			assert.deepEqual(unhandled, []);
 		} finally {
@@ -306,7 +310,7 @@ describe('scheduler', () => {
 		const bullmq = createFakeBullMQ();
 		const connection = { host: '127.0.0.1' };
 		const registry = createScheduler({
-			driver: persistent({ bullmq: bullmq.module, connection, prefix: 'slipher-test' }),
+			driver: persistent({ bullmq: bullmq.module, connection, prefix: 'slipher-test', queueName: 'scheduler' }),
 		});
 		const runs: string[] = [];
 
@@ -332,7 +336,10 @@ describe('scheduler', () => {
 		assert.equal(bullmq.state.queues.length, 0);
 
 		await registry.setup({ initialized: true });
-		assert.equal(bullmq.state.queues[0]!.name, 'slipher-scheduler');
+		assert.equal(bullmq.state.queues[0]!.name, 'scheduler');
+		assert.equal(bullmq.state.workers[0]!.name, 'scheduler');
+		assert.equal(bullmq.state.queueEvents[0]!.name, 'scheduler');
+		assert.deepEqual(bullmq.state.queues[0]!.options, { connection, prefix: 'slipher-test' });
 		assert.deepEqual(bullmq.state.workers[0]!.options, { autorun: false, connection, prefix: 'slipher-test' });
 		assert.deepEqual(bullmq.state.queues[0]!.schedulers, [
 			{
@@ -357,27 +364,50 @@ describe('scheduler', () => {
 
 		await registry.close();
 		assert.equal(bullmq.state.queues[0]!.closed, true);
+		assert.equal(bullmq.state.queueEvents[0]!.closed, true);
 		assert.equal(bullmq.state.workers[0]!.closed, true);
+
+		const defaultBullmq = createFakeBullMQ();
+		const defaultRegistry = createScheduler({ driver: persistent({ bullmq: defaultBullmq.module }) });
+		defaultRegistry.interval('heartbeat', '30s', () => undefined);
+		await defaultRegistry.setup({ initialized: true });
+		assert.equal(defaultBullmq.state.queues[0]!.name, 'slipher-scheduler');
+		assert.equal(defaultBullmq.state.workers[0]!.name, 'slipher-scheduler');
+		assert.equal(defaultBullmq.state.queueEvents[0]!.name, 'slipher-scheduler');
+		await defaultRegistry.close();
 	});
 
 	test('updates persistent task snapshots before emitting queue lifecycle events', async () => {
 		const bullmq = createFakeBullMQ();
 		const registry = createScheduler({ driver: persistent({ bullmq: bullmq.module }) });
-		const events: Array<{ event: string; status: string; runCount: number; error?: string; result?: unknown }> = [];
+		const events: Array<{
+			event: string;
+			status: string;
+			runCount: number;
+			lastRunAt: boolean;
+			lastError: unknown;
+			error?: string;
+			result?: unknown;
+		}> = [];
+		const snapshot = (task: { status: string; runCount: number; lastRunAt?: Date; lastError?: unknown }) => ({
+			status: task.status,
+			runCount: task.runCount,
+			lastRunAt: task.lastRunAt instanceof Date,
+			lastError: task.lastError instanceof Error ? task.lastError.message : task.lastError,
+		});
 
 		registry.interval('heartbeat', '30s', () => 'ok');
 		registry.interval('cleanup', '30s', () => 'ok');
 		registry.on('started', ({ task }) => {
-			events.push({ event: 'started', status: task.status, runCount: task.runCount });
+			events.push({ event: 'started', ...snapshot(task) });
 		});
 		registry.on('completed', ({ task, result }) => {
-			events.push({ event: 'completed', status: task.status, runCount: task.runCount, result });
+			events.push({ event: 'completed', ...snapshot(task), result });
 		});
 		registry.on('failed', ({ task, error }) => {
 			events.push({
 				event: 'failed',
-				status: task.status,
-				runCount: task.runCount,
+				...snapshot(task),
 				error: error instanceof Error ? error.message : String(error),
 			});
 		});
@@ -391,9 +421,16 @@ describe('scheduler', () => {
 		await flushMicrotasks();
 
 		assert.deepEqual(events, [
-			{ event: 'started', status: 'running', runCount: 1 },
-			{ event: 'completed', status: 'completed', runCount: 1, result: 'queue-event-result' },
-			{ event: 'failed', status: 'failed', runCount: 1, error: 'boom' },
+			{ event: 'started', status: 'running', runCount: 1, lastRunAt: true, lastError: undefined },
+			{
+				event: 'completed',
+				status: 'completed',
+				runCount: 1,
+				lastRunAt: true,
+				lastError: undefined,
+				result: 'queue-event-result',
+			},
+			{ event: 'failed', status: 'failed', runCount: 1, lastRunAt: true, lastError: 'boom', error: 'boom' },
 		]);
 		await registry.close();
 	});
@@ -423,6 +460,7 @@ describe('scheduler', () => {
 		bullmq.state.queueEvents[0]!.emit('active', { jobId: 'hb-1' });
 		await flushMicrotasks();
 		await bullmq.state.workers[0]!.processor({ data: { taskId: 'heartbeat' }, id: 'hb-1', name: 'heartbeat' });
+		bullmq.state.queueEvents[0]!.emit('waiting', { jobId: 'hb-1' });
 		bullmq.state.queueEvents[0]!.emit('active', { jobId: 'hb-1', name: 'heartbeat' });
 		bullmq.state.queueEvents[0]!.emit('completed', { jobId: 'hb-1', name: 'heartbeat' });
 		bullmq.state.queueEvents[0]!.emit('completed', { jobId: 'hb-1', name: 'heartbeat' });
@@ -576,7 +614,9 @@ describe('scheduler', () => {
 		await registry.setup({ initialized: true });
 		const resumed = waitForEvent(registry, 'resumed');
 		await registry.pause('daily');
+		assert.equal(registry.get('daily')?.status, 'paused');
 		await registry.resume('daily');
+		assert.equal(registry.get('daily')?.status, 'scheduled');
 		assert.deepEqual(bullmq.state.queues[0]!.removed, ['daily']);
 		assert.deepEqual(
 			bullmq.state.queues[0]!.schedulers.map(item => item.id),

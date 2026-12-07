@@ -163,6 +163,8 @@ describe('ExpirableRedisAdapter', () => {
 
 		// Reads and failed reads/patches do not refresh TTL
 		await aligned.adapter.set(...userEntry('read'));
+		// Age the key below its 5s policy so a refresh on read would move the deadline forward.
+		await sharedClient.pExpire(`${aligned.namespace}:user.read`, 2_000);
 		const initialDeadline = await sharedClient.pExpireTime(`${aligned.namespace}:user.read`);
 		assert.deepEqual(await aligned.adapter.get('user.read'), { id: 'read' });
 		assert.equal(await sharedClient.pExpireTime(`${aligned.namespace}:user.read`), initialDeadline);
@@ -422,6 +424,11 @@ describe('ExpirableRedisAdapter', () => {
 
 		const { adapter } = await createAdapter({ migrateLegacyRelationships: true }, enabledNs);
 		assert.deepEqual(await adapter.getToRelationship('member.guild'), ['user']);
+		assert.deepEqual(await adapter.keys('member.guild'), ['member.guild.user']);
+		assert.equal(
+			await sharedClient.hGet(`${enabledNs}:relationships:owners`, 'member.guild.user'),
+			'member.guild.user',
+		);
 		assert.equal(await sharedClient.exists(`${enabledNs}:member.guild.uset.user`), 0);
 		assert.equal(await sharedClient.exists(`${enabledNs}:member.guild:set`), 0);
 		const [relationshipTtl] = (await sharedClient.hpTTL(`${enabledNs}:relationships:member.guild`, 'user')) ?? [];

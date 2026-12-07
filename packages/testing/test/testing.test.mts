@@ -293,7 +293,6 @@ describe('component, modal, and scene contexts', () => {
 	test('class-bound mockComponentContext and mockModalContext derive metadata, filter, and run', async () => {
 		class GatedButton extends ComponentCommand {
 			componentType = 'Button' as const;
-			customId = 'go';
 			filter(ctx: ComponentContext<'Button'>) {
 				return ctx.customId === 'go';
 			}
@@ -310,13 +309,25 @@ describe('component, modal, and scene contexts', () => {
 				await ctx.write({ content: `submitted:${ctx.customId}` });
 			}
 		}
+		class UngatedButton extends ComponentCommand {
+			componentType = 'Button' as const;
+			customId = 'go';
+			async run(ctx: ComponentContext<'Button'>) {
+				await ctx.write({ content: `ungated:${ctx.customId}` });
+			}
+		}
 
 		const button = mockComponentContext(GatedButton);
 		expect(await button.filter({ customId: 'go' })).toBe(true);
 		expect(await button.filter({ customId: 'nope' })).toBe(false);
-		const btnCtx = await button.run();
+		const btnCtx = await button.run({ customId: 'go' });
 		expect(btnCtx.componentType).toBe('Button');
 		expect(btnCtx.lastResponse()).toMatchObject({ content: 'clicked:go' });
+
+		const ungated = mockComponentContext(UngatedButton);
+		expect(await ungated.filter({ customId: 'go' })).toBe(true);
+		expect(await ungated.filter({ customId: 'other' })).toBe(false);
+		expect((await ungated.run()).lastResponse()).toMatchObject({ content: 'ungated:go' });
 
 		const modal = mockModalContext(GatedModal);
 		expect(await modal.filter({ customId: 'form' })).toBe(true);
@@ -373,15 +384,31 @@ describe('standalone stubs and setupSlipherTesting', () => {
 		const queue = queues.get('email');
 		assert.equal(queue, queues.get('email'));
 
-		for (const options of [{ id: 'custom' }, { delay: '5s' }, { attempts: 2 }, { delay: '5s', priority: 1 }]) {
+		for (const options of [
+			{ id: 'custom' },
+			{ delay: '5s' },
+			{ attempts: 2 },
+			{ priority: 1 },
+			{ retryDelay: '1s' },
+			{ delay: '5s', priority: 1 },
+		]) {
 			await expect(queue.add('send', options)).rejects.toThrow(/Ambiguous queue\.add\(\) call/);
 		}
 		assert.equal(queue.jobs.length, 0);
+
+		for (const payload of [{ delay: '5s', timeout: 1000 }, {}, [], { message: 'hello' }]) {
+			const accepted = await queue.add('send', payload);
+			assert.equal(accepted.name, 'send');
+			assert.deepEqual(accepted.payload, payload);
+			assert.deepEqual(accepted.data, payload);
+			assert.equal(accepted.options, undefined);
+		}
 
 		const job = await queue.add('send', { delay: '5s' }, { id: 'job-1' });
 		assert.equal(job.name, 'send');
 		assert.deepEqual(job.payload, { delay: '5s' });
 		assert.deepEqual(job.options, { id: 'job-1' });
+		assert.equal(queue.jobs.at(-1), job);
 
 		const scheduler = stubScheduler();
 		assert.equal(scheduler.add('heartbeat', '5m', () => undefined).name, 'heartbeat');

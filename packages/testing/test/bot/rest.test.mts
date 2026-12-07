@@ -42,8 +42,10 @@ describe('MockApiHandler and route matching', () => {
 		const ping = defineRoute<never, undefined>()({ method: 'GET', route: '/health' });
 		expect(matchRoute(ping, { method: 'GET', route: '/health' })).toEqual({});
 
+		// Templates are path-only: RouteParamNames and compileRoute disagree on an origin, so it must match nothing.
 		const withOrigin = defineRoute<never, undefined>()({ method: 'GET', route: 'https://api.example.com/health' });
 		expect(matchRoute(withOrigin, { method: 'GET', route: 'https://api.example.com/health' })).toBeUndefined();
+		expect(matchRoute(withOrigin, { method: 'GET', route: '/health' })).toBeUndefined();
 	});
 
 	test('records requests, preserves array bodies, handles strict vs silent fallbacks, and enforces world lookups', async () => {
@@ -108,11 +110,20 @@ describe('MockApiHandler and route matching', () => {
 
 	test('notifies plugin REST observers for success, failure, and 429 ratelimits (including apiError)', async () => {
 		const seen: { phase: string; status?: number; body?: unknown }[] = [];
+		const requests: { client: unknown; method: string; url: string; query: unknown }[] = [];
 		const plugin = createPlugin({
 			name: 'slipher-rest-observer',
 			register(api) {
 				api.rest.observe({
-					onRequest: () => seen.push({ phase: 'request' }),
+					onRequest: payload => {
+						seen.push({ phase: 'request' });
+						requests.push({
+							client: payload.client,
+							method: payload.method,
+							url: payload.url,
+							query: payload.request.query,
+						});
+					},
 					onSuccess: p => seen.push({ phase: 'success', status: p.response.status }),
 					async onRatelimit(p) {
 						seen.push({ phase: 'ratelimit', status: p.response.status, body: await p.response.json() });
@@ -141,6 +152,12 @@ describe('MockApiHandler and route matching', () => {
 					body: { code: 0, message: 'You are being rate limited.', retry_after: 7 },
 				},
 				{ phase: 'fail', status: 429 },
+			]);
+			expect(requests[0]?.client).toBe(bot.client);
+			expect(requests.map(({ method, url, query }) => ({ method, url, query }))).toEqual([
+				{ method: 'GET', url: '/guilds/observer?with_counts=true', query: { with_counts: true } },
+				{ method: 'GET', url: '/guilds/blocked', query: undefined },
+				{ method: 'POST', url: '/channels/limited/messages', query: undefined },
 			]);
 		} finally {
 			await bot.close();
@@ -252,6 +269,7 @@ describe('MockApiHandler and route matching', () => {
 			expect(isDiscordError(guardError, { status: 404, code: DiscordErrors.UnknownMessage.code })).toBe(true);
 			expect(isDiscordError(failError, { status: 404, code: DiscordErrors.UnknownChannel.code })).toBe(true);
 			expect(isDiscordError(guardError, { code: DiscordErrors.UnknownChannel.code })).toBe(false);
+			expect(isDiscordError(guardError, { status: 403, code: DiscordErrors.UnknownMessage.code })).toBe(false);
 			expect(isDiscordError(new Error('not a discord error'))).toBe(false);
 			expect(discordErrorDetail(failError)).toBe('Unknown Channel');
 

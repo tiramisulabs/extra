@@ -178,6 +178,26 @@ describe('DAVE v1 MLS profile', () => {
 			expect(() =>
 				validateDaveLeafNode(provider, { ...leafNode, signature: flipFirstByte(leafNode.signature) }),
 			).toThrow('signature is invalid');
+			expect(() =>
+				validateDaveLeafNode(provider, {
+					...leafNode,
+					credential: { type: 2, identity: leafNode.credential.identity },
+				} as unknown as MlsLeafNode),
+			).toThrow('Basic credential');
+			expect(() =>
+				validateDaveLeafNode(provider, { ...leafNode, source: { type: LeafNodeSource.Update } } as MlsLeafNode),
+			).toThrow('key_package source');
+			expect(() =>
+				validateDaveLeafNode(
+					provider,
+					resignLeaf(identity, leafNode, {
+						capabilities: { ...leafNode.capabilities, extensions: [GREASE_EXTENSION] },
+						extensions: [{ type: GREASE_EXTENSION, data: Uint8Array.of(1) }],
+					}),
+				),
+			).toThrow('cannot contain extensions');
+			expect(() => validateDaveLeafNode(provider, { ...leafNode, encryptionKey: new Uint8Array(65) })).toThrow('P-256');
+			expect(() => validateDaveLeafNode(provider, { ...leafNode, signatureKey: new Uint8Array(65) })).toThrow('P-256');
 
 			const extension = { type: GREASE_EXTENSION, data: Uint8Array.of(1, 2, 3) };
 			const capableLeaf = resignLeaf(identity, leafNode, {
@@ -213,6 +233,7 @@ describe('DAVE v1 MLS profile', () => {
 			expect(() =>
 				validateDaveKeyPackage(provider, resignKeyPackage(identity, keyPackage, { initKey: leafNode.encryptionKey })),
 			).toThrow('must be distinct');
+			expect(() => validateDaveKeyPackage(provider, { ...keyPackage, initKey: new Uint8Array(65) })).toThrow('P-256');
 			expect(() =>
 				validateDaveKeyPackage(provider, { ...keyPackage, signature: flipFirstByte(keyPackage.signature) }),
 			).toThrow('signature is invalid');

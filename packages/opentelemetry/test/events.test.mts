@@ -71,6 +71,7 @@ describe('instrumentEvents (gateway runEvent)', () => {
 			assert.equal(spans.length, 1);
 			assert.equal(spans[0].name, 'event messageCreate');
 			assert.equal(spans[0].kind, SpanKind.CONSUMER);
+			assert.equal(spans[0].attributes['seyfert.event.name'], 'messageCreate');
 			assert.equal(spans[0].attributes['seyfert.shard_id'], 0);
 			assert.equal(recorded[0]['seyfert.event.name'], 'messageCreate');
 			assert.equal(recorded[0]['seyfert.error'], false);

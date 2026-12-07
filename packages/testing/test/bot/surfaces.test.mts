@@ -312,8 +312,9 @@ describe('command surfaces, option resolution, and actor session modes', () => {
 			await bot.client.members.ban(guild.id, 'clone-target');
 			expect(bot.world.query.member({ guildId: guild.id, userId: 'clone-target' })).toBeUndefined();
 			expect(world.build().members.some(e => e.member.user.id === 'clone-target')).toBe(true);
-			expect(actor.user.id).toBe('clone-actor');
-			expect(channel.id).toBeTruthy();
+			// The clone keeps every untouched entity: only the banned member left the bot's world.
+			expect(bot.world.query.member({ guildId: guild.id, userId: actor.user.id })).toBeDefined();
+			expect(bot.world.query.channel({ guildId: guild.id, id: channel.id })).toBeDefined();
 		} finally {
 			await bot.close();
 		}
@@ -445,7 +446,8 @@ describe('command surfaces, option resolution, and actor session modes', () => {
 			expect((await panelist.submitModal('panel:feedback', { rating: '5' })).content).toBe(
 				`feedback:${actor.user.id}:es-ES`,
 			);
-			expect(TEST_USER_ID).toBeTruthy();
+			// The bound actor, not the default test user, reached every handler above.
+			expect(actor.user.id).not.toBe(TEST_USER_ID);
 		} finally {
 			await bot.close();
 		}

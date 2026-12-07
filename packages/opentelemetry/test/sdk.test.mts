@@ -10,8 +10,10 @@ import {
 import { MeterProvider } from '@opentelemetry/sdk-metrics';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { assert, describe, test } from 'vitest';
+// startOpenTelemetry is the early-bootstrap entrypoint, so it must stay importable from the package root.
+import { startOpenTelemetry } from '../src';
 import { resolvePluginOptions } from '../src/options';
-import { startOpenTelemetry, startOwnedSdk } from '../src/sdk';
+import { startOwnedSdk } from '../src/sdk';
 
 class CountingContextManager implements ContextManager {
 	disableCalls = 0;
