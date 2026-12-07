@@ -4,59 +4,34 @@ import { createTraceHandle } from '../src/handle';
 import { record } from '../src/trace-api';
 import { installTestTracer } from './helpers/otel-test-provider.mts';
 
-/**
- * Install BasicTracerProvider + InMemorySpanExporter for span collection.
- * Globals are sticky — this file may run after sdk tests; helper uses setDelegate.
- */
 function withProvider(run: (exporter: InMemorySpanExporter) => Promise<void> | void) {
 	const { exporter, shutdown } = installTestTracer();
 	return Promise.resolve(run(exporter)).finally(() => shutdown());
 }
 
 describe('TraceHandle', () => {
-	test('span is undefined outside active span', () => {
+	test('no-ops outside active spans and forwards attributes, exceptions, and child records inside spans', async () => {
 		const handle = createTraceHandle();
 		assert.equal(handle.span, undefined);
 		assert.equal(handle.setAttributes({ a: 1 }), false);
-	});
+		handle.recordException(new Error('outside'));
 
-	test('span reflects active span inside record and setAttributes works', async () => {
 		await withProvider(async exporter => {
-			const handle = createTraceHandle();
-			await record('work', span => {
+			await record('work', async span => {
 				assert.equal(handle.span, span);
 				assert.equal(handle.setAttributes({ a: 1 }), true);
+				handle.recordException(new Error('handled'));
+				await handle.record('child', () => {
+					assert.ok(handle.span);
+				});
 			});
-			assert.equal(exporter.getFinishedSpans()[0].attributes.a, 1);
-		});
-	});
-
-	test('recordException no-ops outside active span', () => {
-		const handle = createTraceHandle();
-		handle.recordException(new Error('outside'));
-	});
-
-	test('recordException records on active span', async () => {
-		await withProvider(async exporter => {
-			const handle = createTraceHandle();
-			const err = new Error('handled');
-			await record('work', () => {
-				handle.recordException(err);
-			});
-			const span = exporter.getFinishedSpans()[0];
-			assert.ok(span);
-			assert.ok(span.events.some(e => e.name === 'exception'));
-		});
-	});
-
-	test('handle.record creates child spans', async () => {
-		await withProvider(async exporter => {
-			const handle = createTraceHandle();
-			await handle.record('child', () => {
-				assert.ok(handle.span);
-			});
-			assert.equal(exporter.getFinishedSpans().length, 1);
-			assert.equal(exporter.getFinishedSpans()[0].name, 'child');
+			const spans = exporter.getFinishedSpans();
+			assert.deepEqual(
+				spans.map(s => s.name),
+				['child', 'work'],
+			);
+			assert.equal(spans[1].attributes.a, 1);
+			assert.ok(spans[1].events.some(e => e.name === 'exception'));
 		});
 	});
 });

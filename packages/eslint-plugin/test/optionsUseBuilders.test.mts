@@ -9,30 +9,16 @@ const rule = optionsUseBuildersFactory(createRule);
 
 createTester().run('options-use-builders', rule, {
 	valid: [
-		// Inline, created with a seyfert builder.
-		`import { Command, Declare, Options, createStringOption } from 'seyfert';
-@Declare({ name: 'c', description: 'c' })
-@Options({ query: createStringOption({ description: 'q' }) })
-class C extends Command {}`,
-		// Same-file const, created with a seyfert builder — resolved through the variable.
-		`import { Command, Declare, Options, createStringOption } from 'seyfert';
+		// Inline, same-file const with seyfert builders, and subcommand array form.
+		`import { Command, SubCommand, Declare, Options, createStringOption } from 'seyfert';
 const opts = { query: createStringOption({ description: 'q' }) };
-@Declare({ name: 'c', description: 'c' })
-@Options(opts)
-class C extends Command {}`,
-		// Array form (subcommands) is left untouched.
-		`import { Command, SubCommand, Declare, Options } from 'seyfert';
-@Declare({ name: 's', description: 's' })
-class Sub extends SubCommand {}
-@Declare({ name: 'c', description: 'c' })
-@Options([Sub])
-class C extends Command {}`,
-		// Wrong-package guard: a local, non-seyfert `Options` must NOT be touched.
-		`function Options(_options: unknown) {
-	return (_target: unknown) => {};
-}
-@Options({ query: { description: 'q' } })
-class C {}`,
+@Declare({ name: 's', description: 's' }) class Sub extends SubCommand {}
+@Declare({ name: 'c1', description: 'c' }) @Options({ query: createStringOption({ description: 'q' }) }) class C1 extends Command {}
+@Declare({ name: 'c2', description: 'c' }) @Options(opts) class C2 extends Command {}
+@Declare({ name: 'c3', description: 'c' }) @Options([Sub]) class C3 extends Command {}`,
+		// Wrong-package guard: local non-seyfert `Options` is ignored.
+		`function Options(_options: unknown) { return (_target: unknown) => {}; }
+@Options({ query: { description: 'q' } }) class C {}`,
 	],
 	invalid: [
 		{
@@ -44,7 +30,7 @@ class C extends Command {}`,
 			errors: [{ messageId: 'useBuilder' }],
 		},
 		{
-			// Same-file const with a raw object — resolved through the variable.
+			// Same-file const with raw object — resolved through variable.
 			code: `import { Command, Declare, Options } from 'seyfert';
 const opts = { query: { description: 'q' } };
 @Declare({ name: 'c', description: 'c' })
@@ -53,11 +39,9 @@ class C extends Command {}`,
 			errors: [{ messageId: 'useBuilder' }],
 		},
 		{
-			// "Only seyfert" guarantee: a LOCAL function named createStringOption is rejected.
+			// Local function named `createStringOption` is NOT a seyfert builder.
 			code: `import { Command, Declare, Options } from 'seyfert';
-function createStringOption(data: { description: string }) {
-	return data;
-}
+function createStringOption(data: { description: string }) { return data; }
 const opts = { query: createStringOption({ description: 'q' }) };
 @Declare({ name: 'c', description: 'c' })
 @Options(opts)
@@ -68,54 +52,27 @@ class C extends Command {}`,
 });
 
 describe('options-use-builders (disk fixtures)', () => {
-	it('resolves a same-file const and flags a raw option', async () => {
-		const results = await lintProject(
-			{
-				'cmd.ts': `import { Command, Declare, Options } from 'seyfert';
-const opts = { query: { description: 'q' } };
-@Declare({ name: 'c', description: 'c' })
-@Options(opts)
-export class C extends Command {}`,
-			},
-			{ 'seyfert/options-use-builders': 'error' },
-		);
-
-		expect(results[0]?.messages.map(message => message.messageId)).toContain('useBuilder');
-	});
-
-	it('flags a raw option in a record imported from another file', async () => {
-		const results = await lintProject(
-			{
-				'opts.ts': `import { createStringOption } from 'seyfert';
-export const opts = { good: createStringOption({ description: 'g' }), bad: { description: 'b' } };`,
-				'cmd.ts': `import { Command, Declare, Options } from 'seyfert';
-import { opts } from './opts';
-@Declare({ name: 'c', description: 'c' })
-@Options(opts)
-export class C extends Command {}`,
-			},
-			{ 'seyfert/options-use-builders': 'error' },
-		);
-
-		const cmd = results.find(result => result.file.endsWith('cmd.ts'));
-		expect(cmd?.messages.map(message => message.messageId)).toContain('useBuilder');
-	});
-
-	it('accepts an imported record where every option is a seyfert builder', async () => {
+	it('resolves imported option records across files, flagging only raw options', async () => {
 		const results = await lintProject(
 			{
 				'opts.ts': `import { createStringOption, createNumberOption } from 'seyfert';
-export const opts = { a: createStringOption({ description: 'a' }), b: createNumberOption({ description: 'b' }) };`,
-				'cmd.ts': `import { Command, Declare, Options } from 'seyfert';
-import { opts } from './opts';
-@Declare({ name: 'c', description: 'c' })
-@Options(opts)
-export class C extends Command {}`,
+export const goodOpts = { a: createStringOption({ description: 'a' }), b: createNumberOption({ description: 'b' }) };
+export const badOpts = { good: createStringOption({ description: 'g' }), bad: { description: 'b' } };`,
+				'good.ts': `import { Command, Declare, Options } from 'seyfert';
+import { goodOpts } from './opts';
+@Declare({ name: 'g', description: 'g' })
+@Options(goodOpts)
+export class Good extends Command {}`,
+				'bad.ts': `import { Command, Declare, Options } from 'seyfert';
+import { badOpts } from './opts';
+@Declare({ name: 'b', description: 'b' })
+@Options(badOpts)
+export class Bad extends Command {}`,
 			},
 			{ 'seyfert/options-use-builders': 'error' },
 		);
 
-		const cmd = results.find(result => result.file.endsWith('cmd.ts'));
-		expect(cmd?.messages).toHaveLength(0);
+		expect(results.find(r => r.file.endsWith('good.ts'))?.messages).toHaveLength(0);
+		expect(results.find(r => r.file.endsWith('bad.ts'))?.messages.map(m => m.messageId)).toContain('useBuilder');
 	});
 });

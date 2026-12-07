@@ -1,53 +1,32 @@
-import { Command, type CommandContext, Declare } from 'seyfert';
+import { Command, type CommandContext, createEvent, Declare } from 'seyfert';
 import { describe, expect, test } from 'vitest';
 import { createMockBot } from '../../src/bot/bot';
-import { apiUser } from '../../src/bot/payloads';
+import { apiMember, apiUser } from '../../src/bot/payloads';
 import { DiscordErrors } from '../../src/bot/rest';
 import { mockWorld } from '../../src/bot/world';
 import { expectDiscordError } from './_setup';
 
-describe('standalone webhooks', () => {
-	test('create then fetch by id and token', async () => {
+describe('webhooks (standalone CRUD, execution, and harvesting)', () => {
+	test('create, fetch, listFromGuild, edit, delete and token-mismatch rejection', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'wh-guild' });
 		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'wh-actor' }) });
 		const channel = world.registerChannel(guild.id, { id: 'wh-chan' });
-
-		@Declare({ name: 'mk-webhook', description: 'creates and fetches a webhook' })
-		class MkWebhook extends Command {
-			async run(ctx: CommandContext) {
-				const created = await ctx.client.webhooks.create(channel.id, { name: 'logs' });
-				const fetched = await ctx.client.webhooks.fetch(created.id, created.token);
-				await ctx.write({ content: `${created.id}:${fetched.name}` });
-			}
-		}
-
-		const bot = await createMockBot({ commands: [MkWebhook], world });
-		const res = await bot.slash({ name: 'mk-webhook', guildId: guild.id, channel, user: actor.user });
-		expect(res.content).toBe('wh-wh-chan:logs');
-		await bot.close();
-	});
-
-	test('fetch, edit and delete a seeded webhook', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'wh-edit-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'wh-edit-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'wh-edit-chan' });
 		world.registerWebhook(channel.id, { id: 'real-wh', token: 'real-tok', name: 'old' });
 
-		@Declare({ name: 'edit-webhook', description: 'edits then deletes a webhook' })
-		class EditWebhook extends Command {
+		@Declare({ name: 'crud-webhook', description: 'exercises webhook CRUD' })
+		class CrudWebhook extends Command {
 			async run(ctx: CommandContext) {
-				const fetched = await ctx.client.webhooks.fetch('real-wh', 'real-tok');
+				const created = await ctx.client.webhooks.create(channel.id, { name: 'logs' });
+				const fetchedCreated = await ctx.client.webhooks.fetch(created.id, created.token);
+				const guildList = await ctx.client.webhooks.listFromGuild(ctx.guildId ?? '');
+				const fetchedReal = await ctx.client.webhooks.fetch('real-wh', 'real-tok');
 				await ctx.client.webhooks.edit('real-wh', { name: 'new' }, { token: 'real-tok' });
-				await ctx.write({ content: fetched.name ?? '' });
+				await ctx.write({
+					content: `${created.id}:${fetchedCreated.name}:${fetchedReal.name}:${guildList.map(w => w.id).join(',')}`,
+				});
 			}
 		}
-
-		const bot = await createMockBot({ commands: [EditWebhook], world });
-		const res = await bot.slash({ name: 'edit-webhook', guildId: guild.id, channel, user: actor.user });
-		expect(res.content).toBe('old');
-		expect(bot.world.query.webhook({ id: 'real-wh' })?.name).toBe('new');
 
 		@Declare({ name: 'del-webhook', description: 'deletes a webhook' })
 		class DelWebhook extends Command {
@@ -56,83 +35,97 @@ describe('standalone webhooks', () => {
 				await ctx.write({ content: 'gone' });
 			}
 		}
-		const bot2 = await createMockBot({ commands: [DelWebhook], world });
-		await bot2.slash({ name: 'del-webhook', guildId: guild.id, channel, user: actor.user });
-		expect(bot2.world.query.webhook({ id: 'real-wh' })).toBeUndefined();
-		await bot.close();
-		await bot2.close();
+
+		await using bot = await createMockBot({ commands: [CrudWebhook, DelWebhook], world });
+		const res = await bot.slash({ name: 'crud-webhook', guildId: guild.id, channel, user: actor.user });
+		expect(res.content).toContain('wh-wh-chan:logs:old:');
+		expect(res.content).toContain('real-wh');
+		expect(bot.world.query.webhook({ id: 'real-wh' })?.name).toBe('new');
+
+		for (const [method, body] of [
+			['GET', undefined],
+			['POST', { content: 'wrong token' }],
+			['PATCH', { name: 'wrong token' }],
+			['DELETE', undefined],
+		] as const) {
+			await expectDiscordError(
+				bot.rest.request(method, '/webhooks/real-wh/bad-token', body ? { body } : undefined),
+				DiscordErrors.UnknownWebhook,
+			);
+		}
+
+		await bot.slash({ name: 'del-webhook', guildId: guild.id, channel, user: actor.user });
+		expect(bot.world.query.webhook({ id: 'real-wh' })).toBeUndefined();
 	});
 
-	test('execute by real id and token lands the message in the channel, then edit and delete it', async () => {
+	test('command webhook execution lands in the target channel view (not reply) and supports editMessage', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'wh-exec-guild' });
 		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'wh-exec-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'wh-exec-chan' });
-		world.registerWebhook(channel.id, { id: 'exec-wh', token: 'exec-tok' });
+		const dispatch = world.registerChannel(guild.id, { id: 'wh-dispatch' });
+		const logChannel = world.registerChannel(guild.id, { id: 'mod-log', name: 'mod-log' });
+		world.registerWebhook(logChannel.id, { id: 'exec-wh', token: 'exec-tok' });
 
-		@Declare({ name: 'exec-webhook', description: 'executes a webhook' })
-		class ExecWebhook extends Command {
+		@Declare({ name: 'report', description: 'logs via webhook and edits it' })
+		class Report extends Command {
 			async run(ctx: CommandContext) {
 				const message = await ctx.client.webhooks.writeMessage('exec-wh', 'exec-tok', {
-					body: { embeds: [{ title: 'X' }] },
+					body: { embeds: [{ title: 'Report', description: 'spammer reported' }] },
 				});
 				await ctx.client.webhooks.editMessage('exec-wh', 'exec-tok', {
 					messageId: message?.id ?? '',
 					body: { content: 'edited' },
 				});
-				await ctx.write({ content: message?.id ?? 'null' });
+				await ctx.write({ content: 'done' });
 			}
 		}
 
-		const bot = await createMockBot({ commands: [ExecWebhook], world });
-		const res = await bot.slash({ name: 'exec-webhook', guildId: guild.id, channel, user: actor.user });
-		expect(res.content).not.toBe('null');
-		const landed = bot.world.all
-			.message({ channelId: channel.id })
-			.find(message => (message.embeds[0] as { title?: string } | undefined)?.title === 'X');
-		expect(landed?.embeds[0]).toMatchObject({ title: 'X' });
-		expect(landed?.content).toBe('edited');
-		await bot.close();
+		await using bot = await createMockBot({ commands: [Report], world });
+		const res = await bot.slash({ name: 'report', guildId: guild.id, channel: dispatch, user: actor.user });
+		expect(res.content).toBe('done');
+		const log = bot.world.query.channel({ guildId: guild.id, id: 'mod-log' })?.lastMessage;
+		expect(log?.embeds[0]).toMatchObject({ title: 'Report', description: 'spammer reported' });
+		expect(log?.content).toBe('edited');
 	});
 
-	test('webhook token mismatch rejects fetch, execute, edit and delete routes', async () => {
+	test('events logging via synthesized and world-registered snowflake webhooks are harvested into emit result and channel view', async () => {
 		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'wh-token-guild' });
-		const channel = world.registerChannel(guild.id, { id: 'wh-token-chan' });
-		world.registerWebhook(channel.id, { id: 'token-wh', token: 'good-token' });
+		const guild = world.registerGuild({ id: 'wh-evt-guild' });
+		const joinLog = world.registerChannel(guild.id, { id: 'join-log', name: 'join-log' });
+		const seededLog = world.registerChannel(guild.id, { id: 'seeded-log', name: 'seeded-log' });
+		const seededWebhook = world.registerWebhook(seededLog.id, { name: 'seeded' });
+		expect(seededWebhook.id).not.toMatch(/^wh-/);
 
-		const bot = await createMockBot({ world });
-		await expectDiscordError(bot.rest.request('GET', '/webhooks/token-wh/bad-token'), DiscordErrors.UnknownWebhook);
-		await expectDiscordError(
-			bot.rest.request('POST', '/webhooks/token-wh/bad-token', { body: { content: 'wrong token' } }),
-			DiscordErrors.UnknownWebhook,
-		);
-		await expectDiscordError(
-			bot.rest.request('PATCH', '/webhooks/token-wh/bad-token', { body: { name: 'wrong token' } }),
-			DiscordErrors.UnknownWebhook,
-		);
-		await expectDiscordError(bot.rest.request('DELETE', '/webhooks/token-wh/bad-token'), DiscordErrors.UnknownWebhook);
-		await bot.close();
-	});
+		const onJoin = createEvent({
+			data: { name: 'guildMemberAdd' },
+			async run(member, client) {
+				const created = await client.webhooks.create(joinLog.id, { name: 'joins' });
+				if (created.token) {
+					await client.webhooks.writeMessage(created.id, created.token, {
+						body: { embeds: [{ title: 'Joined', description: member.user.username }] },
+					});
+				}
+				await client.webhooks.writeMessage(seededWebhook.id, seededWebhook.token as string, {
+					body: { embeds: [{ title: 'Seeded log', description: member.user.username }] },
+				});
+			},
+		});
 
-	test('listFromGuild returns the guild webhooks', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'wh-list-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'wh-list-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'wh-list-chan' });
-		world.registerWebhook(channel.id, { id: 'guild-wh', name: 'audit' });
+		await using bot = await createMockBot({ events: [onJoin], world });
+		const res = await bot.emit('GUILD_MEMBER_ADD', {
+			guild_id: guild.id,
+			...apiMember({ user: apiUser({ username: 'newbie' }) }),
+		});
 
-		@Declare({ name: 'list-webhooks', description: 'lists guild webhooks' })
-		class ListWebhooks extends Command {
-			async run(ctx: CommandContext) {
-				const list = await ctx.client.webhooks.listFromGuild(ctx.guildId ?? '');
-				await ctx.write({ content: list.map(webhook => webhook.id).join(',') });
-			}
-		}
-
-		const bot = await createMockBot({ commands: [ListWebhooks], world });
-		const res = await bot.slash({ name: 'list-webhooks', guildId: guild.id, channel, user: actor.user });
-		expect(res.content).toBe('guild-wh');
-		await bot.close();
+		expect(res.embeds).toEqual([
+			expect.objectContaining({ title: 'Joined', description: 'newbie' }),
+			expect.objectContaining({ title: 'Seeded log', description: 'newbie' }),
+		]);
+		expect(bot.world.query.channel({ guildId: guild.id, id: 'join-log' })?.lastMessage?.embeds[0]).toMatchObject({
+			title: 'Joined',
+		});
+		expect(bot.world.query.channel({ guildId: guild.id, id: 'seeded-log' })?.lastMessage?.embeds[0]).toMatchObject({
+			title: 'Seeded log',
+		});
 	});
 });

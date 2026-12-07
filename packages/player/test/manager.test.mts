@@ -70,70 +70,34 @@ async function flushWork(iterations = 16): Promise<void> {
 }
 
 describe('PlayerManager', () => {
-	test('owns one player per live connection and exposes a runtime read-only registry', async () => {
-		const manager = PlayerManager.create();
-		const first = createVoiceConnection();
-		const player = manager.create(first.connection);
-
-		expect(manager.create(first.connection)).toBe(player);
-		expect(manager.get(GUILD_ID)).toBe(player);
-		expect(player.positionMs).toBeNull();
-		expect(() => (manager.players as Map<string, GuildPlayer>).clear()).toThrow();
-
-		const second = createVoiceConnection();
-		expect(() => manager.create(second.connection)).toThrowError(
-			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
-		);
-		await player.destroy();
-		expect(manager.get(GUILD_ID)).toBeUndefined();
-		expect(manager.players.size).toBe(0);
-		await manager.close();
-	});
-
-	test('rejects a voice connection that was already destroyed', async () => {
-		const manager = PlayerManager.create();
-		const destroyed = createVoiceConnection(destroyedState());
-
-		expect(() => manager.create(destroyed.connection)).toThrowError(
-			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
-		);
-		await manager.close();
-	});
-
-	test('validates the configured history bound before allocating players', () => {
+	test('owns one player per live connection, validates options, and rejects destroyed or conflicting connections', async () => {
 		expect(() => PlayerManager.create({ historyLimit: -1 })).toThrowError(
 			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
 		);
 		expect(() => PlayerManager.create({ historyLimit: 1.5 })).toThrowError(
 			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
 		);
-	});
 
-	test('rebinds a destroyed voice connection while preserving the player and queued work', async () => {
-		const { provider } = createProvider();
-		const manager = PlayerManager.create({ providers: [provider] });
-		const first = createVoiceConnection({
-			status: 'connecting',
-			confirmed: null,
-			target: { channelId: CHANNEL_ID, selfMute: false, selfDeaf: true },
-		});
+		const manager = PlayerManager.create();
+		expect(() => manager.create(createVoiceConnection(destroyedState()).connection)).toThrowError(
+			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
+		);
+
+		const first = createVoiceConnection();
 		const player = manager.create(first.connection);
-		const queued = await player.enqueue(createTrack());
-		expect(player.state).toEqual({ status: 'waiting', reason: 'voice-unavailable' });
+		expect(manager.create(first.connection)).toBe(player);
+		expect(manager.get(GUILD_ID)).toBe(player);
+		expect(() => (manager.players as Map<string, GuildPlayer>).clear()).toThrow();
+		expect(() => manager.create(createVoiceConnection().connection)).toThrowError(
+			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
+		);
 
-		first.setState(destroyedState());
-		const second = createVoiceConnection();
-		expect(manager.create(second.connection)).toBe(player);
-		const immediate = await player.enqueue(createTrack('custom', 'immediate'));
-		await flushWork();
-		expect(player.current).toBe(queued);
-		expect(player.queue).toEqual([immediate]);
-		expect(second.play).toHaveBeenCalledOnce();
-		expect(first.play).not.toHaveBeenCalled();
+		await player.destroy();
+		expect(manager.get(GUILD_ID)).toBeUndefined();
 		await manager.close();
 	});
 
-	test('fences playback from a destroyed connection when rebind wins the old state event race', async () => {
+	test('rebinds destroyed connections preserving queues, fences old events, and treats mute/suppress as unavailable', async () => {
 		const { close, provider } = createProvider();
 		const manager = PlayerManager.create({ providers: [provider] });
 		const first = createVoiceConnection();
@@ -147,62 +111,44 @@ describe('PlayerManager', () => {
 		expect(manager.create(replacement.connection)).toBe(guildPlayer);
 		manager.handleVoiceStateChange(first.connection, destroyedState());
 		await flushWork();
-
 		expect(first.play.mock.results[0]?.value.stop).toHaveBeenCalledOnce();
 		expect(close).toHaveBeenCalledOnce();
 		expect(replacement.play).toHaveBeenCalledOnce();
 		expect(guildPlayer.current?.track.identifier).toBe('next');
-		await manager.close();
-	});
 
-	test('routes only the current voice connection state and treats mute or suppression as unavailable', async () => {
-		const { provider } = createProvider();
-		const manager = PlayerManager.create({ providers: [provider] });
-		const current = createVoiceConnection();
-		const player = manager.create(current.connection);
-		await player.enqueue(createTrack());
-
-		manager.handleVoiceStateChange(current.connection, readyState({ selfMute: true }));
+		manager.handleVoiceStateChange(replacement.connection, readyState({ selfMute: true }));
 		await flushWork();
-		expect(player.current).toBeNull();
-
-		current.setState(destroyedState());
-		const replacement = createVoiceConnection();
-		manager.create(replacement.connection);
-		manager.handleVoiceStateChange(current.connection, readyState());
+		expect(guildPlayer.current).toBeNull();
+		manager.handleVoiceStateChange(first.connection, readyState());
 		manager.handleVoiceStateChange(replacement.connection, readyState({ suppress: true }));
 		await flushWork();
-		expect(player.state.status).not.toBe('playing');
+		expect(guildPlayer.state.status).not.toBe('playing');
 		await manager.close();
 	});
 
-	test.each([
-		'synchronous',
-		'asynchronous',
-	] as const)('isolates %s Seyfert event and logger failures from player transitions', async mode => {
-		const { provider } = createProvider();
-		const manager = PlayerManager.create({ providers: [provider] });
-		const eventError = new Error(`${mode} event failure`);
-		const loggerError = new Error(`${mode} logger failure`);
-		const emit = vi.fn(() => {
-			if (mode === 'synchronous') throw eventError;
-			return Promise.reject(eventError);
-		});
-		const warn = vi.fn(() => {
-			if (mode === 'synchronous') throw loggerError;
-			return Promise.reject(loggerError);
-		});
-		manager.attach({ events: { emit }, logger: { warn } });
-		const guildPlayer = manager.create(createVoiceConnection().connection);
+	test('isolates sync/async Seyfert event and logger failures and logs post-enqueue media failures', async () => {
+		for (const mode of ['synchronous', 'asynchronous'] as const) {
+			const { provider } = createProvider();
+			const manager = PlayerManager.create({ providers: [provider] });
+			const eventError = new Error(`${mode} event failure`);
+			const loggerError = new Error(`${mode} logger failure`);
+			const emit = vi.fn(() => {
+				if (mode === 'synchronous') throw eventError;
+				return Promise.reject(eventError);
+			});
+			const warn = vi.fn(() => {
+				if (mode === 'synchronous') throw loggerError;
+				return Promise.reject(loggerError);
+			});
+			manager.attach({ events: { emit }, logger: { warn } });
+			const guildPlayer = manager.create(createVoiceConnection().connection);
+			await expect(guildPlayer.enqueue(createTrack())).resolves.toMatchObject({ track: { identifier: 'track' } });
+			await flushWork();
+			expect(emit).toHaveBeenCalled();
+			expect(warn).toHaveBeenCalled();
+			await manager.close();
+		}
 
-		await expect(guildPlayer.enqueue(createTrack())).resolves.toMatchObject({ track: { identifier: 'track' } });
-		await flushWork();
-		expect(emit).toHaveBeenCalled();
-		expect(warn).toHaveBeenCalled();
-		await manager.close();
-	});
-
-	test('logs and emits media failures that happen after enqueue resolves', async () => {
 		const { provider } = createProvider();
 		const failure = new Error('FFmpeg could not be started.');
 		vi.mocked(provider.open).mockRejectedValueOnce(failure);
@@ -211,51 +157,43 @@ describe('PlayerManager', () => {
 		const error = vi.fn();
 		manager.attach({ events: { emit }, logger: { error, warn: vi.fn() } });
 		const guildPlayer = manager.create(createVoiceConnection().connection);
-
 		await expect(guildPlayer.enqueue(createTrack())).resolves.toMatchObject({ track: { identifier: 'track' } });
 		await flushWork();
-
 		expect(error).toHaveBeenCalledWith('@slipher/player failed to play a media track', failure);
 		expect(emit).toHaveBeenCalledWith('playerTrackError', guildPlayer, expect.anything(), failure);
 		expect(guildPlayer.history.at(-1)?.reason).toBe('load-failed');
 		await manager.close();
 	});
 
-	test('resolves in provider order, supports explicit routing, and rejects duplicate provider names', async () => {
+	test('resolves in provider order, validates provider names, and fences abort or manager teardown', async () => {
+		expect(() => PlayerManager.create({ providers: [createProvider('file').provider] })).toThrowError(
+			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
+		);
+
 		const first = createProvider('first').provider;
 		const second = createProvider('second').provider;
 		vi.mocked(first.resolve!).mockResolvedValue(null);
 		const manager = PlayerManager.create({ providers: [first, second] });
-
 		await expect(manager.resolve('match')).resolves.toMatchObject({ kind: 'track', track: { provider: 'second' } });
 		expect(first.resolve).toHaveBeenCalledBefore(vi.mocked(second.resolve!));
 		await expect(manager.resolve('match', { provider: 'second' })).resolves.toMatchObject({ kind: 'track' });
 		await expect(manager.resolve('match', { provider: '' })).rejects.toMatchObject({ code: 'PLAYER_INVALID_ARGUMENT' });
-		await manager.close();
 
-		expect(() => PlayerManager.create({ providers: [createProvider('file').provider] })).toThrowError(
-			expect.objectContaining({ code: 'PLAYER_INVALID_ARGUMENT' }),
-		);
-	});
-
-	test('fences resolve results after abort or manager teardown', async () => {
 		const pending = Promise.withResolvers<MediaLoadResult | null>();
-		const provider = createProvider().provider;
-		vi.mocked(provider.resolve!).mockReturnValue(pending.promise);
-		const manager = PlayerManager.create({ providers: [provider] });
+		vi.mocked(second.resolve!).mockReturnValueOnce(pending.promise);
 		const abort = new AbortController();
-		const resolving = manager.resolve('match', { provider: 'custom', signal: abort.signal });
+		const resolving = manager.resolve('match', { provider: 'second', signal: abort.signal });
 		abort.abort(new Error('cancelled'));
 		pending.resolve({ kind: 'track', track: createTrack() });
 		await expect(resolving).rejects.toThrow('cancelled');
 
 		const late = Promise.withResolvers<MediaLoadResult | null>();
 		let shutdownSignal: AbortSignal | undefined;
-		vi.mocked(provider.resolve!).mockImplementation((_query, context) => {
+		vi.mocked(second.resolve!).mockImplementationOnce((_query, context) => {
 			shutdownSignal = context.signal;
 			return late.promise;
 		});
-		const afterClose = manager.resolve('match', { provider: 'custom' });
+		const afterClose = manager.resolve('match', { provider: 'second' });
 		const closedResolution = expect(afterClose).rejects.toMatchObject({ code: 'PLAYER_DESTROYED' });
 		await manager.close();
 		expect(shutdownSignal?.aborted).toBe(true);

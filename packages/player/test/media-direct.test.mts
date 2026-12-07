@@ -53,21 +53,17 @@ function oggCrc(value: Uint8Array): number {
 }
 
 describe('direct media backend', () => {
-	test('demultiplexes an explicitly identified Ogg Opus byte track without FFmpeg', async () => {
+	test('demultiplexes Ogg Opus byte tracks without FFmpeg and rejects corrupt streams', async () => {
 		const backend = createMediaBackend({ ffmpegPath: '/missing/ffmpeg' });
 		const track = snapshotMediaTrack(bytes(createOggOpus([Uint8Array.of(0xf8, 0xff, 0xfe)]), { format: 'ogg-opus' }));
-		const data = getByteTrackData(track)!;
 		const resource = await backend.open(
-			{ kind: 'bytes', data, format: track.format!, timeline: track.timeline },
+			{ kind: 'bytes', data: getByteTrackData(track)!, format: track.format!, timeline: track.timeline },
 			{ signal: new AbortController().signal },
 		);
 		await expect(collect(resource.packets)).resolves.toEqual([Uint8Array.of(0xf8, 0xff, 0xfe)]);
-		await expect(Promise.all([resource.close(), resource.close(), backend.close()])).resolves.toBeDefined();
-	});
+		await expect(Promise.all([resource.close(), resource.close()])).resolves.toBeDefined();
 
-	test('rejects direct media corruption as a player media failure', async () => {
-		const backend = createMediaBackend();
-		const resource = await backend.open(
+		const corrupt = await backend.open(
 			{
 				kind: 'bytes',
 				data: Uint8Array.of(1, 2, 3),
@@ -76,11 +72,11 @@ describe('direct media backend', () => {
 			},
 			{ signal: new AbortController().signal },
 		);
-		await expect(collect(resource.packets)).rejects.toMatchObject({ code: 'PLAYER_MEDIA_FAILED' });
+		await expect(collect(corrupt.packets)).rejects.toMatchObject({ code: 'PLAYER_MEDIA_FAILED' });
 		await backend.close();
 	});
 
-	test('routes live and seeked Opus sources through FFmpeg', async () => {
+	test('routes live and seeked Opus sources through FFmpeg', () => {
 		const live = buildFfmpegArguments({
 			kind: 'remote',
 			url: 'https://example.com/radio.opus',

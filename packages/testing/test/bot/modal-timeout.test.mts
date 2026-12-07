@@ -51,7 +51,7 @@ class OpenForm extends ComponentCommand {
 	componentType = 'Button' as const;
 	customId = 'open-timed-form';
 	async run(ctx: ComponentContext<'Button'>) {
-		const submit = await ctx.interaction.modal(form(), { waitFor: 100 });
+		const submit = await ctx.interaction.modal(form(), { waitFor: 25 });
 		if (submit) await submit.write({ content: `Saved ${submit.getInputValue('answer')}` });
 	}
 }
@@ -68,7 +68,7 @@ test('waitFor expiry removes the modal and frees the stateful session for a fres
 		const [first] = bot.pendingInteractions().modals;
 		expect(first?.interactionId).toBeTruthy();
 		await expect(actor.slash({ name: 'timed-panel' })).rejects.toThrow(/already has a pending flow/);
-		await new Promise(resolve => setTimeout(resolve, 160));
+		await new Promise(resolve => setTimeout(resolve, 50));
 		expect(bot.pendingInteractions().modals).toEqual([]);
 		await expect(actor.submitModal('timed-form', { answer: 'late' })).rejects.toThrow(/not available/);
 		await actor.clickButton('open-timed-form', { source });
@@ -90,7 +90,7 @@ test('an expired modal does not remove the replacement registered for the same u
 		customId = 'open-timed-form';
 		async run(ctx: ComponentContext<'Button'>) {
 			opens++;
-			void ctx.interaction.modal(form(), { waitFor: opens === 1 ? 100 : 1000 });
+			void ctx.interaction.modal(form(), { waitFor: opens === 1 ? 25 : 1000 });
 		}
 	}
 	const { world, guild, member, channel } = fixture('replace');
@@ -106,7 +106,7 @@ test('an expired modal does not remove the replacement registered for the same u
 		const secondId = bot.pendingInteractions().modals[0]?.interactionId;
 		expect(secondId).toBeTruthy();
 		expect(secondId).not.toBe(firstId);
-		await new Promise(resolve => setTimeout(resolve, 160));
+		await new Promise(resolve => setTimeout(resolve, 50));
 		expect(bot.pendingInteractions().modals).toMatchObject([{ interactionId: secondId }]);
 		await actor.submitModal('timed-form', { answer: 'new' });
 		expect(bot.pendingInteractions().modals).toEqual([]);

@@ -41,7 +41,7 @@ describe.runIf(redisPort)('BullMQ Redis integration', () => {
 				total: 1,
 				waiting: 1,
 			});
-			await delay(100);
+			await delay(30);
 			assert.equal(processed, 0);
 
 			await queue.start();
@@ -73,7 +73,7 @@ describe.runIf(redisPort)('BullMQ Redis integration', () => {
 				prefix: `slipher-retry-test-${randomUUID()}`,
 			}),
 		});
-		const queue = registry.get<{ value: number }, number>(queueName, { attempts: 2, retryDelay: 300 });
+		const queue = registry.get<{ value: number }, number>(queueName, { attempts: 2, retryDelay: 100 });
 		const attemptsStarted: number[] = [];
 		queue.process(job => {
 			attemptsStarted.push(Date.now());
@@ -92,7 +92,7 @@ describe.runIf(redisPort)('BullMQ Redis integration', () => {
 			const retry = await retrying;
 			const lookup = await queue.getJob(job.id);
 
-			assert.equal(retry.delay, 300);
+			assert.equal(retry.delay, 100);
 			assert.equal(retry.job.status, 'delayed');
 			assert.equal(lookup?.status, 'delayed');
 			assert.ok(retry.job.runAt);
@@ -101,7 +101,7 @@ describe.runIf(redisPort)('BullMQ Redis integration', () => {
 
 			await completed;
 			assert.equal(attemptsStarted.length, 2);
-			assert.isAtLeast(lookup.runAt.getTime() - attemptsStarted[0], 250);
+			assert.isAtLeast(lookup.runAt.getTime() - attemptsStarted[0], 70);
 			assert.isBelow(Math.abs(attemptsStarted[1] - lookup.runAt.getTime()), 200);
 		} finally {
 			await registry.close();

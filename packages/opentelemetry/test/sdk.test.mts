@@ -10,7 +10,6 @@ import {
 import { MeterProvider } from '@opentelemetry/sdk-metrics';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { assert, describe, test } from 'vitest';
-import * as publicApi from '../src';
 import { resolvePluginOptions } from '../src/options';
 import { startOpenTelemetry, startOwnedSdk } from '../src/sdk';
 
@@ -18,35 +17,30 @@ class CountingContextManager implements ContextManager {
 	disableCalls = 0;
 	enableCalls = 0;
 	private current: Context = ROOT_CONTEXT;
-
 	active(): Context {
 		return this.current;
 	}
-
 	with<A extends unknown[], F extends (...args: A) => ReturnType<F>>(
-		context: Context,
+		ctx: Context,
 		fn: F,
 		thisArg?: ThisParameterType<F>,
 		...args: A
 	): ReturnType<F> {
 		const previous = this.current;
-		this.current = context;
+		this.current = ctx;
 		try {
 			return fn.call(thisArg, ...args);
 		} finally {
 			this.current = previous;
 		}
 	}
-
-	bind<T>(_context: Context, target: T): T {
+	bind<T>(_ctx: Context, target: T): T {
 		return target;
 	}
-
 	enable(): this {
 		this.enableCalls += 1;
 		return this;
 	}
-
 	disable(): this {
 		this.disableCalls += 1;
 		this.current = ROOT_CONTEXT;
@@ -54,55 +48,18 @@ class CountingContextManager implements ContextManager {
 	}
 }
 
-describe('public SDK bootstrap', () => {
-	test('exports an early bootstrap entrypoint', () => {
-		const exports = publicApi as unknown as Record<string, unknown>;
-		assert.equal(typeof exports.startOpenTelemetry, 'function');
-	});
-
-	test('warns instead of failing silently when a provider is already registered', () => {
-		const warnings: unknown[] = [];
-		const originalWarn = console.warn;
-		try {
-			const globalProvider = trace.getTracerProvider();
-			if (globalProvider instanceof ProxyTracerProvider) {
-				globalProvider.setDelegate(new BasicTracerProvider());
-			} else {
-				trace.setGlobalTracerProvider(new BasicTracerProvider());
-			}
-
-			console.warn = (...args: unknown[]) => {
-				warnings.push(args[0]);
-			};
-			assert.equal(startOpenTelemetry(), undefined);
-		} finally {
-			console.warn = originalWarn;
-			// Other cases in this file need a bare proxy provider again.
-			trace.disable();
-		}
-
-		assert.equal(warnings.length, 1);
-		assert.match(String(warnings[0]), /startOpenTelemetry\(\) did nothing/);
-	});
-});
-
-describe('startOwnedSdk', () => {
-	// Globals are sticky: success path first while the process proxy is clean,
-	// then register a real provider and assert we refuse to start again.
-	test('starts NodeSDK when the global provider is still a bare proxy', async () => {
+describe('SDK bootstrap and startOwnedSdk', () => {
+	test('starts and restarts NodeSDK on a bare proxy, and warns / returns undefined when a provider is already registered', async () => {
 		const contextManager = new CountingContextManager();
-		const exporter = new InMemorySpanExporter();
 		const owned = startOwnedSdk(
 			resolvePluginOptions({
 				autoDetectResources: false,
 				contextManager,
 				serviceName: 'test-owned-sdk',
-				spanProcessors: [new SimpleSpanProcessor(exporter)],
+				spanProcessors: [new SimpleSpanProcessor(new InMemorySpanExporter())],
 			}),
 		);
-		assert.ok(owned);
-		assert.ok(owned.sdk);
-		assert.equal(typeof owned.shutdown, 'function');
+		assert.ok(owned?.sdk);
 		assert.ok(contextManager.enableCalls > 0);
 		await owned.shutdown();
 
@@ -110,14 +67,38 @@ describe('startOwnedSdk', () => {
 		const second = startOwnedSdk(
 			resolvePluginOptions({
 				autoDetectResources: false,
-				serviceName: 'test-owned-sdk-second-setup',
+				serviceName: 'test-owned-sdk-second',
 				spanProcessors: [new SimpleSpanProcessor(secondExporter)],
 			}),
 		);
-		assert.ok(second, 'a fresh SDK should start after the owned SDK was shut down');
+		assert.ok(second);
 		trace.getTracer('restart-test').startSpan('second setup').end();
 		assert.equal(secondExporter.getFinishedSpans().length, 1);
 		await second.shutdown();
+
+		// Existing real provider: startOpenTelemetry warns and startOwnedSdk returns undefined
+		const warnings: unknown[] = [];
+		const originalWarn = console.warn;
+		const existing = new BasicTracerProvider();
+		try {
+			const globalProvider = trace.getTracerProvider();
+			if (globalProvider instanceof ProxyTracerProvider) {
+				globalProvider.setDelegate(existing);
+			} else {
+				trace.setGlobalTracerProvider(existing);
+			}
+			console.warn = (...args: unknown[]) => {
+				warnings.push(args[0]);
+			};
+			assert.equal(startOpenTelemetry(), undefined);
+			assert.equal(startOwnedSdk(resolvePluginOptions({})), undefined);
+		} finally {
+			console.warn = originalWarn;
+			trace.disable();
+			await existing.shutdown();
+		}
+		assert.equal(warnings.length, 1);
+		assert.match(String(warnings[0]), /startOpenTelemetry\(\) did nothing/);
 	});
 
 	test('shutdown preserves context and metrics providers that the host already owned', async () => {
@@ -134,23 +115,12 @@ describe('startOwnedSdk', () => {
 			);
 			assert.ok(owned);
 			await owned.shutdown();
-
 			assert.equal(hostContext.disableCalls, 0);
 			assert.equal(metrics.getMeterProvider(), hostMetrics);
 		} finally {
 			context.disable();
 			metrics.disable();
 			await hostMetrics.shutdown();
-		}
-	});
-
-	test('returns undefined when a real provider is already registered', () => {
-		const provider = new BasicTracerProvider();
-		trace.setGlobalTracerProvider(provider);
-		try {
-			assert.equal(startOwnedSdk(resolvePluginOptions({})), undefined);
-		} finally {
-			void provider.shutdown();
 		}
 	});
 });

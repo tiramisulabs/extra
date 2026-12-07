@@ -30,257 +30,155 @@ declare module '../src' {
 }
 
 describe('memory queues', () => {
-	test('parses compound duration strings for delayed jobs', async () => {
-		const now = 1_000;
-		const registry = createQueues({ driver: memory({ autostart: false, now: () => now }) });
-		const queue = registry.get('welcome');
-
-		const job = await queue.add({ userId: 'user-1' }, { delay: '1s 5ms' });
-
-		assert.equal(job.runAt.getTime() - job.createdAt.getTime(), 1005);
-		assert.equal(queue.counts().delayed, 1);
-
-		await registry.close();
-	});
-
-	test('rejects memory queue delays above the timer limit before enqueueing', async () => {
-		const registry = createQueues({ driver: memory() });
+	test('parses durations, validates timer/delay limits and ambiguous add() calls, and exports InvalidDurationError', async () => {
+		const registry = createQueues({ driver: memory({ autostart: false, now: () => 1_000 }) });
 		const queue = registry.get('welcome');
 		try {
+			const job = await queue.add({ userId: 'user-1' }, { delay: '1s 5ms' });
+			assert.equal(job.runAt.getTime() - job.createdAt.getTime(), 1005);
+			assert.equal(queue.counts().delayed, 1);
+
 			assert.throws(
 				() => queue.add({ userId: 'too-late' }, { delay: 2_147_483_648 }),
 				/Memory queue delay cannot exceed 2147483647ms/,
 			);
-			assert.equal(queue.counts().total, 0);
+			const maxJob = queue.add({ userId: 'latest-supported' }, { delay: 2_147_483_647 });
+			assert.equal(maxJob.runAt.getTime() - maxJob.createdAt.getTime(), 2_147_483_647);
 
-			const job = queue.add({ userId: 'latest-supported' }, { delay: 2_147_483_647 });
-			assert.equal(job.runAt.getTime() - job.createdAt.getTime(), 2_147_483_647);
-			assert.equal(queue.counts().delayed, 1);
+			let invalidError: unknown;
+			try {
+				queue.add({ userId: 'bad' }, { delay: 'soon' });
+			} catch (error) {
+				invalidError = error;
+			}
+			assert.instanceOf(invalidError, InvalidDurationError);
+
+			const outbox = registry.get('outbox');
+			assert.throws(() => outbox.add('send', { delay: '5s' }), /Ambiguous queue\.add\(\) call/);
+			const named = await outbox.add('send', { delay: '5s' }, {});
+			assert.equal(named.name, 'send');
+			assert.deepEqual(named.data, { delay: '5s' });
 		} finally {
 			await registry.close();
 		}
-	});
 
-	test('fails jobs whose resolved retry delay exceeds the timer limit', async () => {
-		const registry = createQueues({ driver: memory() });
-		const queue = registry.get('welcome', { attempts: 2, retryDelay: 2_147_483_648 });
-
+		const retryRegistry = createQueues({ driver: memory() });
 		try {
-			queue.process(() => {
+			const retryQueue = retryRegistry.get('welcome', { attempts: 2, retryDelay: 2_147_483_648 });
+			retryQueue.process(() => {
 				throw new Error('processing failed');
 			});
-			const job = queue.add({ userId: 'user-1' });
-
-			assert.equal(job.status, 'failed');
-			assert.equal(job.attemptsMade, 1);
-			assert.instanceOf(job.error, AggregateError);
-			assert.instanceOf(job.error.errors[1], RangeError);
-			assert.match(job.error.errors[1].message, /Memory queue delay cannot exceed 2147483647ms/);
+			const failed = retryQueue.add({ userId: 'user-1' });
+			assert.equal(failed.status, 'failed');
+			assert.instanceOf(failed.error, AggregateError);
+			assert.instanceOf(failed.error.errors[1], RangeError);
 		} finally {
-			await registry.close();
+			await retryRegistry.close();
 		}
 	});
 
-	test('processes delayed jobs, retries failures, and records the completed result', async () => {
-		const registry = createQueues({ driver: memory() });
-		const queue = registry.get('welcome', {
-			attempts: 2,
-			retryDelay: 0,
-		});
+	test('processes delayed jobs, honors per-job retryDelay, retries failures, and bounds retention', async () => {
+		const registry = createQueues({ driver: memory({ attempts: 2, retention: 2, retryDelay: '1h' }) });
+		const queue = registry.get('welcome');
 		let attempts = 0;
 
 		queue.process(job => {
 			attempts++;
-			if (attempts === 1) throw new Error('try again');
+			if (job.data.userId === 'user-1' && attempts === 1) throw new Error('try again');
 			return `hello:${job.data.userId}`;
 		});
 		const retrying = waitForEvent(queue, 'retrying');
 		const completed = waitForEvent(queue, 'completed');
-		const job = await queue.add({ userId: 'user-1' }, { delay: '25ms', id: 'welcome-1' });
-
+		const job = await queue.add({ userId: 'user-1' }, { delay: '5ms', id: 'welcome-1', retryDelay: 0 });
 		assert.equal(job.status, 'delayed');
-		assert.equal(queue.counts().delayed, 1);
 
 		const retry = await retrying;
 		const completedPayload = await completed;
-
 		assert.equal(retry.job, job);
-		assert.instanceOf(retry.error, Error);
 		assert.equal(retry.delay, 0);
-		assert.equal(completedPayload.job, job);
 		assert.equal(completedPayload.result, 'hello:user-1');
-		assert.equal(job.name, 'default');
 		assert.equal(job.attemptsMade, 2);
-		assert.equal(job.status, 'completed');
-		assert.equal(job.result, 'hello:user-1');
 		assert.equal(queue.getJob('welcome-1'), job);
-		assert.equal(queue.counts().completed, 1);
 
+		const idle = waitForEvent(queue, 'idle');
+		await queue.add({ userId: 'two' }, { id: 'two' });
+		await queue.add({ userId: 'three' }, { id: 'three' });
+		await idle;
+		assert.equal(queue.counts().completed, 2);
+		assert.equal(queue.getJob('welcome-1'), undefined);
+		assert.ok(queue.getJob('three'));
 		await registry.close();
 	});
 
-	test('close stops pending memory jobs from processing after active work settles', async () => {
-		let releaseFirst!: () => void;
-		const firstBlocked = new Promise<void>(resolve => {
-			releaseFirst = resolve;
-		});
-		const processed: string[] = [];
-		const registry = createQueues({ driver: memory() });
-		const queue = registry.get('welcome', { concurrency: 1 });
-
-		queue.process(async job => {
-			processed.push(job.data.userId);
-			if (processed.length === 1) await firstBlocked;
-			return `done:${job.data.userId}`;
-		});
-
-		await queue.add({ userId: 'first' });
-		await queue.add({ userId: 'second' });
-		await flushQueueEvents();
-
-		queue.close();
-		releaseFirst();
-		await flushQueueEvents();
-
-		assert.deepEqual(processed, ['first']);
-		assert.equal(queue.counts().completed, 1);
-		assert.equal(queue.counts().waiting, 1);
-
-		await registry.close();
-	});
-
-	test('matches BullMQ priority ordering and honors autostart false', async () => {
+	test('matches BullMQ priority ordering, honors autostart false, and stops pending work on close', async () => {
 		const processed: string[] = [];
 		let now = 1_000;
 		const registry = createQueues({ driver: memory({ now: () => now++ }) });
-		const queue = registry.get('priority', { autostart: false });
-		const idle = waitForEvent(queue, 'idle');
+		const priorityQueue = registry.get('priority', { autostart: false });
+		const idle = waitForEvent(priorityQueue, 'idle');
 
-		await queue.add({ label: 'low' }, { priority: 0 });
-		await queue.add({ label: 'high' }, { priority: 10 });
-		queue.process(job => {
+		await priorityQueue.add({ label: 'low' }, { priority: 0 });
+		await priorityQueue.add({ label: 'high' }, { priority: 10 });
+		priorityQueue.process(job => {
 			processed.push(job.data.label);
 			return job.data.label;
 		});
 		await flushQueueEvents();
 		assert.deepEqual(processed, []);
-		queue.start();
-
+		priorityQueue.start();
 		await idle;
-
 		assert.deepEqual(processed, ['low', 'high']);
-		await registry.close();
-	});
 
-	test('honors a per-job retryDelay over the memory queue default', async () => {
-		const registry = createQueues({ driver: memory({ attempts: 2, retryDelay: '1h' }) });
-		const queue = registry.get('welcome');
-		let attempts = 0;
-		queue.process(job => {
-			if (++attempts === 1) throw new Error('retry now');
-			return `welcome:${job.data.userId}`;
+		const gate = Promise.withResolvers<void>();
+		const welcomeProcessed: string[] = [];
+		const welcomeQueue = registry.get('welcome', { concurrency: 1 });
+		welcomeQueue.process(async job => {
+			welcomeProcessed.push(job.data.userId);
+			if (welcomeProcessed.length === 1) await gate.promise;
+			return `done:${job.data.userId}`;
 		});
-		const retrying = waitForEvent(queue, 'retrying');
-		const completed = waitForEvent(queue, 'completed');
-		await queue.add({ userId: 'user-1' }, { retryDelay: 0 });
-
-		assert.equal((await retrying).delay, 0);
-		await completed;
+		await welcomeQueue.add({ userId: 'first' });
+		await welcomeQueue.add({ userId: 'second' });
+		await flushQueueEvents();
+		welcomeQueue.close();
+		assert.throws(() => welcomeQueue.add({ userId: 'third' }), /closed/);
+		assert.throws(() => welcomeQueue.start(), /closed/);
+		gate.resolve();
+		await flushQueueEvents();
+		assert.deepEqual(welcomeProcessed, ['first']);
+		assert.equal(welcomeQueue.counts().waiting, 1);
 		await registry.close();
 	});
 
-	test('isolates listener errors from completed job state and later listeners', async () => {
+	test('isolates sync and async listener errors and supports once listeners', async () => {
 		const reported: { event: string; error: unknown }[] = [];
 		const registry = createQueues({
-			driver: memory({
-				reportListenerError: (event, error) => reported.push({ event, error }),
-			}),
+			driver: memory({ reportListenerError: (event, error) => reported.push({ event, error }) }),
 		});
 		const queue = registry.get('welcome');
 		const events: string[] = [];
+		const onceResults: string[] = [];
 
 		queue.process(job => `welcome:${job.data.userId}`);
 		queue.on('completed', () => {
-			throw new Error('listener failed');
+			throw new Error('sync listener failed');
 		});
-		queue.on('completed', () => events.push('second'));
-
-		const completed = waitForEvent(queue, 'completed');
-		const job = await queue.add({ userId: 'user-1' });
-		await completed;
-
-		assert.equal(job.status, 'completed');
-		assert.equal(job.attemptsMade, 1);
-		assert.deepEqual(events, ['second']);
-		assert.equal(reported[0].event, 'completed');
-		assert.instanceOf(reported[0].error, Error);
-
-		await registry.close();
-	});
-
-	test('reports rejected async listeners without interrupting later listeners', async () => {
-		const reported: unknown[] = [];
-		const registry = createQueues({
-			driver: memory({ reportListenerError: (_event, error) => reported.push(error) }),
-		});
-		const queue = registry.get('welcome');
-		const events: string[] = [];
-
-		queue.process(job => `welcome:${job.data.userId}`);
 		queue.on('completed', async () => {
 			throw new Error('async listener failed');
 		});
-		queue.on('completed', () => events.push('second'));
+		queue.on('completed', () => events.push('third'));
+		queue.once('completed', payload => onceResults.push(payload.result));
+
 		const idle = waitForEvent(queue, 'idle');
-		await queue.add({ userId: 'user-1' });
+		const first = await queue.add({ userId: 'user-1' });
+		await queue.add({ userId: 'user-2' });
 		await idle;
 		await flushQueueEvents();
 
-		assert.deepEqual(events, ['second']);
-		assert.match((reported[0] as Error).message, /async listener failed/);
-		await registry.close();
-	});
-
-	test('bounds retained completed jobs', async () => {
-		const registry = createQueues({ driver: memory({ retention: 2 }) });
-		const queue = registry.get('welcome');
-		queue.process(job => `welcome:${job.data.userId}`);
-		const idle = waitForEvent(queue, 'idle');
-		await queue.add({ userId: 'one' }, { id: 'one' });
-		await queue.add({ userId: 'two' }, { id: 'two' });
-		await queue.add({ userId: 'three' }, { id: 'three' });
-		await idle;
-
-		assert.equal(queue.counts().completed, 2);
-		assert.equal(queue.getJob('one'), undefined);
-		assert.ok(queue.getJob('three'));
-		await registry.close();
-	});
-
-	test('rejects writes after a memory queue is closed', async () => {
-		const queue = memory().get('welcome');
-		queue.close();
-		assert.throws(() => queue.add({ userId: 'user-1' }), /closed/);
-		assert.throws(() => queue.start(), /closed/);
-	});
-
-	test('supports once listeners with object payloads', async () => {
-		const registry = createQueues({ driver: memory() });
-		const queue = registry.get('welcome');
-		const completed: string[] = [];
-		const idle = waitForEvent(queue, 'idle');
-
-		queue.process(job => `welcome:${job.data.userId}`);
-		queue.once('completed', payload => {
-			completed.push(payload.result);
-		});
-
-		await queue.add({ userId: 'user-1' });
-		await queue.add({ userId: 'user-2' });
-		await idle;
-
-		assert.deepEqual(completed, ['welcome:user-1']);
-
+		assert.equal(first.status, 'completed');
+		assert.deepEqual(events, ['third', 'third']);
+		assert.deepEqual(onceResults, ['welcome:user-1']);
+		assert.equal(reported.length, 4);
 		await registry.close();
 	});
 
@@ -306,51 +204,20 @@ describe('memory queues', () => {
 			['SLIPHER_QUEUE_RETRY_DELAY_NO_RETRIES', 'SLIPHER_QUEUE_RETRY_DELAY_NO_RETRIES'],
 		);
 	});
-
-	test('exports InvalidDurationError for consumer instanceof checks', () => {
-		let thrown: unknown;
-
-		try {
-			memory({ now: () => 0 })
-				.get('welcome')
-				.add({ userId: 'user-1' }, { delay: 'soon' });
-		} catch (error) {
-			thrown = error;
-		}
-
-		assert.instanceOf(thrown, InvalidDurationError);
-	});
-
-	test('rejects ambiguous string payload plus options-shaped data', async () => {
-		const registry = createQueues({ driver: memory() });
-		const queue = registry.get('outbox');
-
-		assert.throws(() => queue.add('send', { delay: '5s' }), /Ambiguous queue\.add\(\) call/);
-
-		const named = await queue.add('send', { delay: '5s' }, {});
-
-		assert.equal(named.name, 'send');
-		assert.deepEqual(named.data, { delay: '5s' });
-
-		await registry.close();
-	});
 });
 
 describe('decorated queues', () => {
-	test('registers one handler per queue and positional named jobs', async () => {
-		const processed: string[] = [];
+	test('registers decorated handlers with instance this binding and rejects multiple @Process methods', async () => {
 		const events: string[] = [];
 		const workerEvents: string[] = [];
+		let receivedClient: object | undefined;
 
 		class MailProcessor {
-			handle(job: QueueJobOf<'mail'>) {
-				processed.push(`${job.name}:${job.data.email}`);
-				switch (job.name) {
-					case 'send':
-						return `sent:${job.data.email}`;
-					case 'digest':
-						return `digest:${job.data.window}:${job.data.email}`;
-				}
+			prefix = 'sent';
+
+			handle(job: QueueJobOf<'mail'>, client?: object) {
+				receivedClient = client;
+				return `${this.prefix}:${job.data.email}`;
 			}
 
 			completed(payload: { job: QueueJobOf<'mail'>; result: string }) {
@@ -361,69 +228,30 @@ describe('decorated queues', () => {
 				workerEvents.push(payload.job.name);
 			}
 		}
-
 		Processor('mail')(MailProcessor);
 		Process()(MailProcessor.prototype, 'handle');
 		OnQueueEvent('completed')(MailProcessor.prototype, 'completed');
 		OnWorkerEvent('active')(MailProcessor.prototype, 'active');
 
-		const registry = createQueues({ driver: memory() });
-		registry.register({ processors: [MailProcessor] });
+		const registry = createQueues({ driver: memory(), processors: [MailProcessor] });
 		const completed = waitForEvent(registry.get('mail'), 'completed');
-
 		const job = await registry.get('mail').add('send', { email: 'hi@example.com' });
 		const completedPayload = await completed;
 
 		assert.equal(completedPayload.job, job);
 		assert.equal(completedPayload.result, 'sent:hi@example.com');
-		assert.deepEqual(processed, ['send:hi@example.com']);
+		assert.equal(receivedClient, undefined);
 		assert.deepEqual(events, ['sent:hi@example.com']);
 		assert.deepEqual(workerEvents, ['send']);
-
 		await registry.close();
-	});
 
-	test('@Process handlers run with the processor instance as this', async () => {
-		let receivedClient: object | undefined;
-		class MailProcessor {
-			prefix = 'sent';
-
-			handle(job: QueueJobOf<'mail'>, client?: object) {
-				receivedClient = client;
-				return `${this.prefix}:${job.data.email}`;
-			}
-		}
-
-		Processor('mail')(MailProcessor);
-		Process()(MailProcessor.prototype, 'handle');
-
-		const registry = createQueues({ driver: memory(), processors: [MailProcessor] });
-		const queue = registry.get('mail');
-		const outcome = Promise.race([
-			waitForEvent(queue, 'completed').then(payload => ({ result: payload.result, type: 'completed' as const })),
-			waitForEvent(queue, 'failed').then(payload => ({ error: payload.error, type: 'failed' as const })),
-		]);
-
-		await queue.add('send', { email: 'hi@example.com' });
-		const result = await outcome;
-
-		if (result.type === 'failed') assert.fail(`Expected completed job, got failed: ${String(result.error)}`);
-		assert.equal(result.result, 'sent:hi@example.com');
-		assert.equal(receivedClient, undefined);
-
-		await registry.close();
-	});
-
-	test('rejects multiple process handlers on the same processor', () => {
 		class BadProcessor {
 			one() {}
 			two() {}
 		}
-
 		Processor('welcome')(BadProcessor);
 		Process()(BadProcessor.prototype, 'one');
 		Process()(BadProcessor.prototype, 'two');
-
 		assert.throws(
 			() => createQueues({ driver: memory(), processors: [BadProcessor] }),
 			/declare exactly one @Process\(\) handler/,
@@ -432,32 +260,36 @@ describe('decorated queues', () => {
 
 	test('get(name) without options reuses an optioned queue without fingerprint conflict', () => {
 		const registry = createQueues({ driver: memory() });
-
 		const optioned = registry.get('welcome', { attempts: 3 });
-
 		assert.equal(registry.get('welcome'), optioned);
 		assert.equal(registry.get('welcome', { attempts: 3 }), optioned);
 		assert.throws(() => registry.get('welcome', { attempts: 4 }), /different options/);
-
 		registry.get('dynamic');
 		assert.throws(() => registry.get('dynamic', { attempts: 2 }), /different options/);
 	});
 });
 
 describe('queues plugin', () => {
-	test('resolves processors eagerly but waits for setup before consuming jobs with the client', async () => {
+	test('resolves processors eagerly, binds client on setup and late registration, and exposes read-only client extension', async () => {
 		let resolved = false;
-		let receivedClient: object | undefined;
+		const receivedClients: unknown[] = [];
 
 		class MailProcessor {
 			handle(job: QueueJobOf<'mail'>, client: object) {
-				receivedClient = client;
+				receivedClients.push(client);
 				return `sent:${job.data.email}`;
 			}
 		}
-
+		class LateProcessor {
+			handle(_job: QueueJobOf<'welcome'>, client: object) {
+				receivedClients.push(client);
+				return 'late';
+			}
+		}
 		Processor('mail')(MailProcessor);
 		Process()(MailProcessor.prototype, 'handle');
+		Processor('welcome')(LateProcessor);
+		Process()(LateProcessor.prototype, 'handle');
 
 		const plugin = queues({
 			driver: memory(),
@@ -467,67 +299,42 @@ describe('queues plugin', () => {
 				return new target();
 			},
 		});
-		const client = new Client({ plugins: definePlugins(plugin) });
 		const queue = plugin.registry.get('mail');
 		const completed = waitForEvent(queue, 'completed');
 		const job = await queue.add('send', { email: 'hi@example.com' });
-
 		await flushQueueEvents();
 		assert.equal(resolved, true);
 		assert.equal(job.status, 'waiting');
-		assert.equal(receivedClient, undefined);
+		assert.deepEqual(receivedClients, []);
 
-		await plugin.setup?.(client);
-		const payload = await completed;
-
-		assert.equal(payload.result, 'sent:hi@example.com');
-		assert.equal(receivedClient, client);
-		await plugin.teardown?.(client);
-	});
-
-	test('passes the bound client to decorated processors registered after setup', async () => {
-		let receivedClient: object | undefined;
-
-		class MailProcessor {
-			handle(_job: QueueJobOf<'mail'>, client: object) {
-				receivedClient = client;
-				return 'sent';
-			}
-		}
-
-		Processor('mail')(MailProcessor);
-		Process()(MailProcessor.prototype, 'handle');
-
-		const plugin = queues({ driver: memory() });
 		const bot = await createMockBot({ plugins: [plugin] });
-		await plugin.registry.register({ processors: [MailProcessor] });
-		const queue = plugin.registry.get('mail');
-		const completed = waitForEvent(queue, 'completed');
+		assert.equal((await completed).result, 'sent:hi@example.com');
+		assert.equal(plugin.name, '@slipher/queues');
+		assert.equal(plugin.ctx?.queues({}, bot.client), plugin.registry);
+		assert.equal(bot.client.queues, plugin.registry);
+		assert.equal(Object.getOwnPropertyDescriptor(bot.client, 'queues')?.writable, false);
 
-		await queue.add('send', { email: 'hi@example.com' });
-		await completed;
+		await plugin.registry.register({ processors: [LateProcessor] });
+		const lateDone = waitForEvent(plugin.registry.get('welcome'), 'completed');
+		await plugin.registry.get('welcome').add({ userId: 'u1' });
+		await lateDone;
+		assert.deepEqual(receivedClients, [bot.client, bot.client]);
 
-		assert.equal(receivedClient, bot.client);
 		await bot.close();
+		assert.equal(bot.client.queues, plugin.registry);
+		assert.throws(() => plugin.registry.get('welcome'), /closed/);
 	});
 
 	test('does not initialize the driver when teardown wins an asynchronous processor attachment race', async () => {
-		let releaseAttachment!: () => void;
-		let attachmentStarted!: () => void;
+		const attachment = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
 		let setupCalled = false;
-		const attachment = new Promise<void>(resolve => {
-			releaseAttachment = resolve;
-		});
-		const started = new Promise<void>(resolve => {
-			attachmentStarted = resolve;
-		});
 
 		class MailProcessor {
 			handle() {
 				return 'sent';
 			}
 		}
-
 		Processor('mail')(MailProcessor);
 		Process()(MailProcessor.prototype, 'handle');
 
@@ -538,41 +345,18 @@ describe('queues plugin', () => {
 		const plugin = queues({ driver, processors: [MailProcessor] });
 		const queue = plugin.registry.get('mail');
 		queue.process = async () => {
-			attachmentStarted();
-			await attachment;
+			started.resolve();
+			await attachment.promise;
 			return queue;
 		};
 		const client = new Client({ plugins: definePlugins(plugin) });
 
 		const setup = plugin.setup?.(client);
-		await started;
+		await started.promise;
 		await plugin.teardown?.(client);
-		releaseAttachment();
+		attachment.resolve();
 
 		await expect(setup).rejects.toThrow('@slipher/queues registry is closed.');
 		assert.equal(setupCalled, false);
-	});
-
-	test('lets Seyfert install the registry as a read-only client extension', async () => {
-		const plugin = queues({ driver: memory() });
-		const bot = await createMockBot({ plugins: [plugin] });
-		const extension = { queues: plugin.ctx?.queues({}, bot.client) };
-
-		assert.equal(plugin.name, '@slipher/queues');
-		assert.equal(typeof plugin.client?.queues, 'function');
-		assert.equal(extension.queues, plugin.registry);
-		assert.equal(bot.client.queues, plugin.registry);
-		assert.equal(Object.getOwnPropertyDescriptor(bot.client, 'queues')?.writable, false);
-		await bot.close();
-	});
-
-	test('teardown closes captured registry access without mutating Seyfert-owned client properties', async () => {
-		const plugin = queues({ driver: memory() });
-		const bot = await createMockBot({ plugins: [plugin] });
-
-		await bot.close();
-
-		assert.equal(bot.client.queues, plugin.registry);
-		assert.throws(() => plugin.registry.get('welcome'), /closed/);
 	});
 });

@@ -2,11 +2,10 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
 	test: {
-		fileParallelism: false,
+		// Share warm TypeScript ProjectService instances across rule files within a
+		// small worker pool so parallel files don't each cold-start seyfert's .d.ts.
 		isolate: false,
-		// Type-aware rule-tester builds a full TS program against seyfert's .d.ts on the
-		// first case of each file; that cold-start exceeds the 5s default on slower CI
-		// runners (warm cases run in ~20ms).
+		maxWorkers: 3,
 		testTimeout: 30_000,
 	},
 });

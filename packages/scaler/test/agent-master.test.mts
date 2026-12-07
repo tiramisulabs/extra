@@ -66,29 +66,21 @@ class SlowFakeRunner extends FakeRunner {
 }
 
 class BlockingStopRunner extends FakeRunner {
-	readonly stopStarted: Promise<void>;
-	private readonly stopBarrier: Promise<void>;
-	private markStopStarted!: () => void;
-	private releaseStop!: () => void;
-
-	constructor() {
-		super();
-		this.stopStarted = new Promise(resolve => (this.markStopStarted = resolve));
-		this.stopBarrier = new Promise(resolve => (this.releaseStop = resolve));
-	}
+	readonly stopStarted = Promise.withResolvers<void>();
+	private readonly stopBarrier = Promise.withResolvers<void>();
 
 	override async spawn(request: WorkerLaunchRequest, hooks: WorkerRunnerHooks): Promise<RunningWorker> {
 		this.requests.push(request);
 		const worker = new FakeRunningWorker(hooks, async () => {
-			this.markStopStarted();
-			await this.stopBarrier;
+			this.stopStarted.resolve();
+			await this.stopBarrier.promise;
 		});
 		this.workers.push(worker);
 		return worker;
 	}
 
 	finishStop() {
-		this.releaseStop();
+		this.stopBarrier.resolve();
 	}
 }
 
@@ -152,7 +144,10 @@ async function setup(authToken = 'secret', runner: FakeRunner = new FakeRunner()
 }
 
 describe('agent and master integration', () => {
-	it('runs the vanilla WorkerClient manager protocol', async () => {
+	it('runs the WorkerClient manager protocol, enforces auth, and preserves workers across control-plane loss', async () => {
+		const rejected = await setup('wrong-secret');
+		await expect(rejected.agent.start()).rejects.toThrow(/401/);
+
 		const { master, agent, runner } = await setup();
 		await agent.start();
 		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
@@ -171,31 +166,24 @@ describe('agent and master integration', () => {
 		await until(() => hasMessage(worker, 'ALLOW_CONNECT'));
 		worker.message({ type: 'WORKER_SHARDS_CONNECTED', workerId: 0 });
 		worker.message({ type: 'WORKER_READY', workerId: 0 });
-
 		await expect(launchTask).resolves.toBeUndefined();
 		expect(master.hosts.get('host-a')?.observed[0]).toMatchObject({ workerId: 0, ready: true, identity });
 
-		const stopTask = master.stop(target, 0, identity);
-		await expect(stopTask).resolves.toBeUndefined();
+		await expect(master.stop(target, 0, identity)).resolves.toBeUndefined();
 		expect(worker.stopCalls).toBe(1);
 		expect(master.hosts.get('host-a')?.observed).toEqual([]);
-	});
 
-	it('preserves workers when the control plane disconnects', async () => {
-		const { master, agent, runner } = await setup();
-		await agent.start();
-		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
-		const launchTask = master.launch(target, 0, identity, topology, launch());
-		await until(() => runner.workers.length === 1);
-		runner.workers[0]!.message({ type: 'WORKER_READY', workerId: 0 });
-		await launchTask;
-
+		// Control-plane disconnect must not stop running workers
+		const secondLaunch = master.launch(target, 0, identity, topology, launch());
+		await until(() => runner.workers.length === 2);
+		runner.workers[1]!.message({ type: 'WORKER_READY', workerId: 0 });
+		await secondLaunch;
 		await master.close();
 		await until(() => agent.state === 'disconnected');
-		expect(runner.workers[0]!.stopCalls).toBe(0);
+		expect(runner.workers[1]!.stopCalls).toBe(0);
 	});
 
-	it('respawns a crashed worker locally with a fresh token', async () => {
+	it('respawns crashed workers locally with fresh tokens and cancels pending respawns on stop', async () => {
 		const { master, agent, runner } = await setup();
 		await agent.start();
 		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
@@ -220,29 +208,37 @@ describe('agent and master integration', () => {
 		expect(replacementIdentity.slot).toBe(identity.slot);
 		expect(replacementIdentity.token).not.toBe(identity.token);
 		expect(master.hosts.get('host-a')?.observed[0]?.identity).toEqual(replacementIdentity);
+
+		const delayed = await setup('secret', new FakeRunner(), 15);
+		await delayed.agent.start();
+		const delayedLaunch = delayed.master.launch(
+			{ hostId: 'host-a', bootId: delayed.agent.descriptor.bootId },
+			0,
+			identity,
+			topology,
+			launch(),
+		);
+		await until(() => delayed.runner.workers.length === 1);
+		delayed.runner.workers[0]!.message({ type: 'WORKER_READY', workerId: 0 });
+		await delayedLaunch;
+		delayed.runner.workers[0]!.exit(1, null);
+		await delayed.agent.stop();
+		await delayed.agent.start();
+		await new Promise(resolve => setTimeout(resolve, 35));
+		expect(delayed.runner.workers).toHaveLength(1);
 	});
 
-	it('cancels a pending respawn across stop and a new agent session', async () => {
-		const { master, agent, runner } = await setup('secret', new FakeRunner(), 100);
-		await agent.start();
-		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
-		const launchTask = master.launch(target, 0, identity, topology, launch());
-		await until(() => runner.workers.length === 1);
-		runner.workers[0]!.message({ type: 'WORKER_READY', workerId: 0 });
-		await launchTask;
-
-		runner.workers[0]!.exit(1, null);
-		await agent.stop();
-		await agent.start();
-		await new Promise(resolve => setTimeout(resolve, 200));
-
-		expect(runner.workers).toHaveLength(1);
-	});
-
-	it('fails launch immediately when a worker requests unsupported manager RPC', async () => {
+	it('rejects resharding before spawn and fails launch on unsupported manager RPC', async () => {
 		const { master, agent, runner } = await setup();
 		await agent.start();
 		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
+		const reshardingLaunch = launch();
+		reshardingLaunch.workerData.resharding = true;
+		await expect(master.launch(target, 0, identity, topology, reshardingLaunch)).rejects.toThrow(
+			'does not support workerData.resharding=true',
+		);
+		expect(runner.workers).toHaveLength(0);
+
 		const launchTask = master.launch(target, 0, identity, topology, launch());
 		await until(() => runner.workers.length === 1);
 		runner.workers[0]!.message({
@@ -254,18 +250,6 @@ describe('agent and master integration', () => {
 		});
 		await expect(launchTask).rejects.toThrow(/WorkerAdapter is not supported/);
 		expect(runner.workers[0]!.stopCalls).toBe(1);
-	});
-
-	it('rejects workerData.resharding before spawning a worker', async () => {
-		const { master, agent, runner } = await setup();
-		await agent.start();
-		const workerLaunch = launch();
-		workerLaunch.workerData.resharding = true;
-
-		await expect(
-			master.launch({ hostId: 'host-a', bootId: agent.descriptor.bootId }, 0, identity, topology, workerLaunch),
-		).rejects.toThrow('does not support workerData.resharding=true');
-		expect(runner.workers).toHaveLength(0);
 	});
 
 	it('keeps another host route when a lost host reconnects with a stale ready snapshot', async () => {
@@ -379,119 +363,102 @@ describe('agent and master integration', () => {
 		);
 	});
 
-	it('stops a child whose LAUNCH is still waiting for runner.spawn', async () => {
-		const runner = new SlowFakeRunner();
-		const { master, agent } = await setup('secret', runner);
-		await agent.start();
-		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
-		const launchTask = master.launch(target, 0, identity, topology, launch());
-		await until(() => runner.workers.length === 1);
-
-		await expect(agent.stop()).resolves.toBeUndefined();
-		expect(runner.workers[0]!.exited).toBe(true);
-		expect(agent.workers).toEqual([]);
+	it('stops spawns in flight and serializes restart behind an in-flight stop', async () => {
+		const slowRunner = new SlowFakeRunner();
+		const slow = await setup('secret', slowRunner);
+		await slow.agent.start();
+		const launchTask = slow.master.launch(
+			{ hostId: 'host-a', bootId: slow.agent.descriptor.bootId },
+			0,
+			identity,
+			topology,
+			launch(),
+		);
+		await until(() => slowRunner.workers.length === 1);
+		await expect(slow.agent.stop()).resolves.toBeUndefined();
+		expect(slowRunner.workers[0]!.exited).toBe(true);
+		expect(slow.agent.workers).toEqual([]);
 		await expect(launchTask).rejects.toThrow();
-	});
 
-	it('waits for an in-flight stop before restarting', async () => {
-		const runner = new BlockingStopRunner();
-		const { master, agent } = await setup('secret', runner);
-		await agent.start();
-		const target = { hostId: 'host-a', bootId: agent.descriptor.bootId };
-		const launchTask = master.launch(target, 0, identity, topology, launch());
-		await until(() => runner.workers.length === 1);
-		runner.workers[0]!.message({ type: 'WORKER_READY', workerId: 0 });
-		await launchTask;
+		const blockingRunner = new BlockingStopRunner();
+		const blocking = await setup('secret', blockingRunner);
+		await blocking.agent.start();
+		const blockingLaunch = blocking.master.launch(
+			{ hostId: 'host-a', bootId: blocking.agent.descriptor.bootId },
+			0,
+			identity,
+			topology,
+			launch(),
+		);
+		await until(() => blockingRunner.workers.length === 1);
+		blockingRunner.workers[0]!.message({ type: 'WORKER_READY', workerId: 0 });
+		await blockingLaunch;
 
-		const stopTask = agent.stop();
-		await runner.stopStarted;
+		const stopTask = blocking.agent.stop();
+		await blockingRunner.stopStarted.promise;
 		let restartSettled = false;
-		const restartTask = agent.start().then(() => (restartSettled = true));
-		await new Promise(resolve => setTimeout(resolve, 20));
+		const restartTask = blocking.agent.start().then(() => (restartSettled = true));
+		await new Promise(resolve => setTimeout(resolve, 10));
 		expect(restartSettled).toBe(false);
-
-		runner.finishStop();
+		blockingRunner.finishStop();
 		await stopTask;
 		await restartTask;
-		expect(agent.state).toBe('authenticated');
+		expect(blocking.agent.state).toBe('authenticated');
 	});
 
-	it('rejects authentication before HELLO', async () => {
-		const { agent } = await setup('wrong-secret');
-		await expect(agent.start()).rejects.toThrow(/401/);
-	});
-
-	it('skips a stale identify reservation without delaying the next request in its bucket', async () => {
+	it('enforces identify rate-limit cooldowns across stale reservations, deferred sends, and failed sends', async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(1_000);
-		const master = new ScalerMaster({ authToken: 'secret', port: 0, now: () => Date.now() });
+
+		const staleMaster = new ScalerMaster({ authToken: 'secret', port: 0, now: () => Date.now() });
 		const sent: IdentifyGrantMessage[] = [];
-		const host = identifyHost(message => {
+		const staleHost = identifyHost(message => {
 			sent.push(message);
 		});
-		const identify = identifyHarness(master);
-
-		identify(host, identifyRequest(0, 'stale'));
-		identify(host, identifyRequest(1, 'next'));
-		host.observed.delete(0);
+		const staleIdentify = identifyHarness(staleMaster);
+		staleIdentify(staleHost, identifyRequest(0, 'stale'));
+		staleIdentify(staleHost, identifyRequest(1, 'next'));
+		staleHost.observed.delete(0);
 		await vi.advanceTimersByTimeAsync(0);
-
 		expect(sent.map(message => message.requestId)).toEqual(['next']);
-
-		identify(host, identifyRequest(2, 'serialized'));
+		staleIdentify(staleHost, identifyRequest(2, 'serialized'));
 		await vi.advanceTimersByTimeAsync(5_499);
 		expect(sent.map(message => message.requestId)).toEqual(['next']);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(sent.map(message => message.requestId)).toEqual(['next', 'serialized']);
-	});
 
-	it('starts the identify cooldown when a deferred grant send settles', async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(1_000);
-		const master = new ScalerMaster({ authToken: 'secret', port: 0, now: () => Date.now() });
-		const attempts: string[] = [];
-		let resolveFirst!: () => void;
-		const firstSend = new Promise<void>(resolve => (resolveFirst = resolve));
-		const host = identifyHost(message => {
-			attempts.push(message.requestId);
-			if (message.requestId === 'deferred') return firstSend;
+		const deferredMaster = new ScalerMaster({ authToken: 'secret', port: 0, now: () => Date.now() });
+		const deferredAttempts: string[] = [];
+		const firstSend = Promise.withResolvers<void>();
+		const deferredHost = identifyHost(message => {
+			deferredAttempts.push(message.requestId);
+			if (message.requestId === 'deferred') return firstSend.promise;
 			return undefined;
 		});
-		const identify = identifyHarness(master);
-
-		identify(host, identifyRequest(0, 'deferred'));
-		identify(host, identifyRequest(1, 'next'));
-		await vi.advanceTimersByTimeAsync(0);
+		const deferredIdentify = identifyHarness(deferredMaster);
+		deferredIdentify(deferredHost, identifyRequest(0, 'deferred'));
+		deferredIdentify(deferredHost, identifyRequest(1, 'next'));
 		await vi.advanceTimersByTimeAsync(6_000);
-		expect(attempts).toEqual(['deferred']);
-
-		resolveFirst();
-		await vi.advanceTimersByTimeAsync(0);
+		expect(deferredAttempts).toEqual(['deferred']);
+		firstSend.resolve();
 		await vi.advanceTimersByTimeAsync(5_499);
-		expect(attempts).toEqual(['deferred']);
+		expect(deferredAttempts).toEqual(['deferred']);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(attempts).toEqual(['deferred', 'next']);
-	});
+		expect(deferredAttempts).toEqual(['deferred', 'next']);
 
-	it('keeps the identify cooldown when sending a grant fails', async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(1_000);
-		const master = new ScalerMaster({ authToken: 'secret', port: 0, now: () => Date.now() });
-		const attempts: string[] = [];
-		const host = identifyHost(message => {
-			attempts.push(message.requestId);
+		const failMaster = new ScalerMaster({ authToken: 'secret', port: 0, now: () => Date.now() });
+		const failAttempts: string[] = [];
+		const failHost = identifyHost(message => {
+			failAttempts.push(message.requestId);
 			if (message.requestId === 'failed') throw new Error('send failed');
 		});
-		const identify = identifyHarness(master);
-
-		identify(host, identifyRequest(0, 'failed'));
-		identify(host, identifyRequest(1, 'next'));
-		await vi.advanceTimersByTimeAsync(0);
+		const failIdentify = identifyHarness(failMaster);
+		failIdentify(failHost, identifyRequest(0, 'failed'));
+		failIdentify(failHost, identifyRequest(1, 'next'));
 		await vi.advanceTimersByTimeAsync(5_499);
-		expect(attempts).toEqual(['failed']);
+		expect(failAttempts).toEqual(['failed']);
 		await vi.advanceTimersByTimeAsync(1);
-
-		expect(attempts).toEqual(['failed', 'next']);
+		expect(failAttempts).toEqual(['failed', 'next']);
 	});
 });
 
@@ -552,5 +519,5 @@ function isMessage(message: unknown, type: string) {
 }
 
 async function until(predicate: () => boolean) {
-	await vi.waitFor(() => expect(predicate()).toBe(true), { timeout: 2_000, interval: 5 });
+	await vi.waitFor(() => expect(predicate()).toBe(true), { timeout: 2_000, interval: 1 });
 }

@@ -28,30 +28,24 @@ function thrown(callback: () => unknown): unknown {
 }
 
 describe('proactive gates', () => {
-	test('uses a deterministic sliding window without boundary bursts', () => {
+	test('SlidingWindow enforces deterministic sliding capacity, explicit retry delays, and expiry', () => {
 		const gate = new SlidingWindow(2, 1_000);
 		gate.record(0);
 		gate.record(1);
-
 		assert.equal(gate.occupancy(999), 2);
 		assert.equal(gate.blockedFor(999), 1);
 		assert.equal(gate.blockedFor(1_000), 0);
 		assert.equal(gate.occupancy(1_000), 1);
-	});
 
-	test('honors an explicit Discord global retry delay', () => {
-		const gate = new SlidingWindow(50, 1_000);
-		gate.blockFor(250, 1_000);
-		assert.equal(gate.blockedFor(1_100), 150);
-		assert.equal(gate.blockedFor(1_250), 0);
-	});
+		const retryGate = new SlidingWindow(50, 1_000);
+		retryGate.blockFor(250, 1_000);
+		assert.equal(retryGate.blockedFor(1_100), 150);
+		assert.equal(retryGate.blockedFor(1_250), 0);
 
-	test('releases invalid request capacity as entries expire', () => {
 		const budget = new SlidingWindow(2, 10_000);
 		budget.record(100);
 		budget.record(200);
 		budget.record(300);
-
 		assert.equal(budget.remaining(200), 0);
 		assert.equal(budget.blockedFor(300), 9_900);
 		assert.equal(budget.remaining(10_100), 0);
@@ -59,47 +53,39 @@ describe('proactive gates', () => {
 		assert.equal(budget.remaining(10_200), 1);
 	});
 
-	test('times out admission and rejects work beyond total admitted capacity', async () => {
+	test('RequestScheduler enforces admission capacity, queue timeout, and per-token fairness', async () => {
 		vi.useFakeTimers();
 		try {
 			vi.setSystemTime(1_000);
 			const blocked = new SlidingWindow(1, 1_000);
 			blocked.record(Date.now());
-			const scheduler = new RequestScheduler(1, 10, new SlidingWindow(10, 1_000), () => {});
-			const queued = scheduler
-				.submitReserved(scheduler.reserve('queued'), {
+			const timeoutScheduler = new RequestScheduler(1, 10, new SlidingWindow(10, 1_000), () => {});
+			const queued = timeoutScheduler
+				.submitReserved(timeoutScheduler.reserve('queued'), {
 					requestId: 'queued',
 					context: context('blocked', blocked),
 					run: async () => undefined,
 				})
 				.catch(error => error);
 
-			const overload = thrown(() => scheduler.reserve('overloaded'));
+			const overload = thrown(() => timeoutScheduler.reserve('overloaded'));
 			assert.instanceOf(overload, ProxyError);
 			assert.equal(overload.code, 'PROXY_OVERLOADED');
 			await vi.advanceTimersByTimeAsync(10);
 			const timeout = await queued;
 			assert.instanceOf(timeout, ProxyError);
 			assert.equal(timeout.code, 'PROXY_QUEUE_TIMEOUT');
-		} finally {
-			vi.useRealTimers();
-		}
-	});
 
-	test('allows another token context to pass a gate-blocked FIFO head', async () => {
-		vi.useFakeTimers();
-		try {
-			vi.setSystemTime(1_000);
-			const blockedGate = new SlidingWindow(1, 1_000);
-			blockedGate.record(Date.now());
-			const scheduler = new RequestScheduler(2, 2_000, new SlidingWindow(10, 1_000), () => {});
+			const fairnessGate = new SlidingWindow(1, 1_000);
+			fairnessGate.record(Date.now());
+			const fairnessScheduler = new RequestScheduler(2, 2_000, new SlidingWindow(10, 1_000), () => {});
 			const dispatched: string[] = [];
-			const blocked = scheduler.submitReserved(scheduler.reserve('blocked'), {
+			const blockedWork = fairnessScheduler.submitReserved(fairnessScheduler.reserve('blocked'), {
 				requestId: 'blocked',
-				context: context('first', blockedGate),
+				context: context('first', fairnessGate),
 				run: async () => dispatched.push('blocked'),
 			});
-			const independent = scheduler.submitReserved(scheduler.reserve('independent'), {
+			const independent = fairnessScheduler.submitReserved(fairnessScheduler.reserve('independent'), {
 				requestId: 'independent',
 				context: context('second'),
 				run: async () => dispatched.push('independent'),
@@ -108,14 +94,14 @@ describe('proactive gates', () => {
 			await independent;
 			assert.deepEqual(dispatched, ['independent']);
 			await vi.advanceTimersByTimeAsync(1_000);
-			await blocked;
+			await blockedWork;
 			assert.deepEqual(dispatched, ['independent', 'blocked']);
 		} finally {
 			vi.useRealTimers();
 		}
 	});
 
-	test('counts requests already handed to ApiHandler against admission capacity', async () => {
+	test('RequestScheduler counts in-flight work against admission and drains admitted entries', async () => {
 		const held = deferred<void>();
 		const scheduler = new RequestScheduler(1, 1_000, new SlidingWindow(10, 1_000), () => {});
 		const first = scheduler.submitReserved(scheduler.reserve('first'), {
@@ -128,21 +114,13 @@ describe('proactive gates', () => {
 		const overload = thrown(() => scheduler.reserve('second'));
 		assert.instanceOf(overload, ProxyError);
 		assert.equal(overload.code, 'PROXY_OVERLOADED');
-		held.resolve();
-		await first;
-	});
 
-	test('drains admitted queue entries instead of rejecting them immediately', async () => {
-		const scheduler = new RequestScheduler(1, 1_000, new SlidingWindow(10, 1_000), () => {});
-		const result = scheduler.submitReserved(scheduler.reserve('queued'), {
-			requestId: 'queued',
-			context: context('token'),
-			run: async () => 'done',
-		});
 		scheduler.startDraining();
-		assert.equal(await result, 'done');
 		const draining = thrown(() => scheduler.reserve('new'));
 		assert.instanceOf(draining, ProxyError);
 		assert.equal(draining.code, 'PROXY_DRAINING');
+
+		held.resolve();
+		await first;
 	});
 });

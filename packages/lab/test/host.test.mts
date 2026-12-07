@@ -151,8 +151,8 @@ test('start, act, SSE reconnect, view and inspect over RPC', async () => {
 	await replayReader?.cancel();
 });
 
-test('rejects nonlocal Host, bad JSON and invalid actions', async () => {
-	const host = await startHost({ projectModule: fixture });
+test('rejects nonlocal Host, bad JSON, invalid actions, lifecycle RPCs, and unknown checkpoint routes', async () => {
+	const host = await startHost({ projectModule: fixture, dataDir: await tempDataDir() });
 	hosts.push(host);
 	const foreign = await new Promise<number>((done, reject) => {
 		const req = request(`${host.url}/api/describe`, { headers: { Host: 'evil.example:1234' } }, res => {
@@ -177,6 +177,31 @@ test('rejects nonlocal Host, bad JSON and invalid actions', async () => {
 	expect(((await invalid.json()) as { error: string }).error).toContain('action.kind');
 	const tooLarge = await fetch(`${host.url}/api/session`, { method: 'POST', body: 'x'.repeat(1024 * 1024 + 1) });
 	expect(tooLarge.status).toBe(413);
+
+	for (const [id, req] of [
+		{ type: 'session.start', payload: { scenario: { id: 'flow', version: 1 } } },
+		{ type: 'session.dispose' },
+		{ type: 'project.describe' },
+	].entries()) {
+		const response = await post(host.url, '/api/rpc', { version: PROTOCOL_VERSION, id, ...req });
+		expect(response.status).toBe(400);
+		expect(await response.json()).toEqual({ error: `Use lifecycle endpoint for ${req.type}` });
+	}
+	const info = (await (await fetch(`${host.url}/api/host`)).json()) as { run: { session: boolean } };
+	expect(info.run.session).toBe(false);
+
+	for (const [method, path] of [
+		['DELETE', '/api/checkpoints/x'],
+		['PUT', '/api/checkpoints/x'],
+		['GET', '/api/checkpoints/x/replay'],
+		['POST', '/api/checkpoints/x/replay/extra'],
+		['POST', '/api/checkpoints/x/export'],
+		['GET', '/api/checkpoints/x/unknown'],
+	]) {
+		const response = await fetch(`${host.url}${path}`, { method });
+		expect(response.status, `${method} ${path}`).toBe(404);
+		expect(await response.json()).toEqual({ error: 'Route not found' });
+	}
 });
 
 test('rejects non-loopback bind before listen', async () => {
@@ -318,41 +343,6 @@ test('checkpoint HTTP save, load, replay, export and strict load errors', async 
 	);
 	expect((await fetch(`${host.url}/api/checkpoints/linked`)).status).toBe(400);
 	expect(await readFile(outside, 'utf8')).toBe('untouched');
-});
-
-test('/api/rpc refuses lifecycle requests that have their own endpoints', async () => {
-	const host = await startHost({ projectModule: fixture, dataDir: await tempDataDir() });
-	hosts.push(host);
-	const requests = [
-		{ type: 'session.start', payload: { scenario: { id: 'flow', version: 1 } } },
-		{ type: 'session.dispose' },
-		{ type: 'project.describe' },
-	];
-	for (const [id, request] of requests.entries()) {
-		const response = await post(host.url, '/api/rpc', { version: PROTOCOL_VERSION, id, ...request });
-		expect(response.status).toBe(400);
-		expect(await response.json()).toEqual({ error: `Use lifecycle endpoint for ${request.type}` });
-	}
-	const info = (await (await fetch(`${host.url}/api/host`)).json()) as { run: { session: boolean } };
-	expect(info.run.session).toBe(false);
-});
-
-test('unknown checkpoint sub-routes and methods are 404', async () => {
-	const host = await startHost({ projectModule: fixture, dataDir: await tempDataDir() });
-	hosts.push(host);
-	const unknown = [
-		['DELETE', '/api/checkpoints/x'],
-		['PUT', '/api/checkpoints/x'],
-		['GET', '/api/checkpoints/x/replay'],
-		['POST', '/api/checkpoints/x/replay/extra'],
-		['POST', '/api/checkpoints/x/export'],
-		['GET', '/api/checkpoints/x/unknown'],
-	];
-	for (const [method, path] of unknown) {
-		const response = await fetch(`${host.url}${path}`, { method });
-		expect(response.status, `${method} ${path}`).toBe(404);
-		expect(await response.json()).toEqual({ error: 'Route not found' });
-	}
 });
 
 test('uploaded bytes reach the bot and remain downloadable after checkpoint replay on a new port', async () => {

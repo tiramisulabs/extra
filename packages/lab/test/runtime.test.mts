@@ -151,16 +151,24 @@ describe('lab runtime', () => {
 		const child = createChildSession({
 			projectModule: resolve(process.cwd(), 'test/fixtures/lifecycle.cjs'),
 			preset: { scenario: { id: 'life', version: 1 } },
-			rpcTimeoutMs: 80,
+			rpcTimeoutMs: 250,
 			disposeTimeoutMs: 100,
 		});
 		await child.start();
 		const { pid } = (await child.inspectProject('identity')) as { pid: number };
 		const hung = child.inspectProject('hang');
 		const waiting = child.inspect();
-		await expect(hung).rejects.toThrow('session.inspectProject timed out after 80ms; external cleanup may be pending');
-		await expect(waiting).rejects.toThrow('session.inspectProject timed out after 80ms');
-		await new Promise(done => setTimeout(done, 800));
+		await expect(hung).rejects.toThrow('session.inspectProject timed out after 250ms; external cleanup may be pending');
+		await expect(waiting).rejects.toThrow('session.inspectProject timed out after 250ms');
+		const deadline = Date.now() + 2000;
+		while (Date.now() < deadline) {
+			try {
+				process.kill(pid, 0);
+				await new Promise(done => setTimeout(done, 15));
+			} catch {
+				break;
+			}
+		}
 		await expect(child.inspect()).rejects.toThrow('not running');
 		expect(() => process.kill(pid, 0)).toThrow();
 	});
@@ -227,6 +235,15 @@ describe('lab runtime', () => {
 			expect(error).toBeInstanceOf(AggregateError);
 			expect((error as Error).message).toContain('session.start timed out after 80ms');
 			expect((error as Error).message).toContain('forced shutdown or cleanup failed; external cleanup may be pending');
+			const exitDeadline = Date.now() + 2000;
+			while (Date.now() < exitDeadline) {
+				try {
+					process.kill(pid, 0);
+					await new Promise<void>(done => setImmediate(done));
+				} catch {
+					break;
+				}
+			}
 			expect(() => process.kill(pid, 0)).toThrow();
 		} finally {
 			vi.useRealTimers();

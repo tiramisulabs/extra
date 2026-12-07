@@ -2,21 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { createLogicalWorkers, resolveShardTopology } from '../src/workers';
 
 describe('logical workers', () => {
-	it('splits an exclusive shard range into stable workers', () => {
+	it('splits shard ranges, rejects out-of-bounds ranges, and resolves topology through gateway.bot.get', async () => {
 		expect(createLogicalWorkers({ totalShards: 7, shardsPerWorker: 2, shardStart: 1, shardEnd: 6 })).toEqual([
 			{ workerId: 0, shardStart: 1, shardEnd: 3, totalShards: 7 },
 			{ workerId: 1, shardStart: 3, shardEnd: 5, totalShards: 7 },
 			{ workerId: 2, shardStart: 5, shardEnd: 6, totalShards: 7 },
 		]);
-	});
-
-	it('rejects ranges outside the Discord topology', () => {
 		expect(() => createLogicalWorkers({ totalShards: 2, shardsPerWorker: 1, shardEnd: 3 })).toThrow(
 			/shardEnd cannot exceed/,
 		);
-	});
 
-	it('resolves topology through gateway.bot.get without WorkerManager', async () => {
 		const info = {
 			url: 'wss://gateway.discord.gg',
 			shards: 4,

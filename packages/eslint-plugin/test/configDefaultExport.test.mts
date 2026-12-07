@@ -7,26 +7,17 @@ const rule = configDefaultExportFactory(createRule);
 
 createTester().run('config-default-export', rule, {
 	valid: [
-		// Angle-bracket type assertion on the default export — unwrapped, still valid.
-		`import { config } from 'seyfert';
-export default <unknown>config.bot({ token: 't', locations: { base: 'src' } });`,
-		// Idiomatic: the bot config IS the default export.
+		// Idiomatic default exports (bot and http).
 		`import { config } from 'seyfert';
 export default config.bot({ token: 't', locations: { base: 'src' } });`,
-		// Idiomatic: the http config IS the default export (publicKey + applicationId required).
 		`import { config } from 'seyfert';
 export default config.http({ token: 't', publicKey: 'p', applicationId: 'a', locations: { base: 'src' } });`,
-		// Wrong-package guard: a local, non-seyfert `config` is never flagged.
+		// Type wrappers (`<T>`, `as`, `satisfies`) around the default export are unwrapped.
+		`import { config } from 'seyfert';
+export default (<unknown>config.bot({ token: 't', locations: { base: 'src' } }) as unknown) satisfies unknown;`,
+		// Wrong-package guard: local non-seyfert `config` is ignored.
 		`const config = { bot(_d: unknown) {}, http(_d: unknown) {} };
 config.bot({ token: 't' });`,
-		// Soundness: a same-named method on an unrelated object is ignored.
-		`const thing = { bot() {} };
-thing.bot();`,
-		// `as` / `satisfies` wrapping the default export are unwrapped — still valid.
-		`import { config } from 'seyfert';
-export default config.bot({ token: 't', locations: { base: 'src' } }) as unknown;`,
-		`import { config } from 'seyfert';
-export default config.http({ token: 't', publicKey: 'p', applicationId: 'a', locations: { base: 'src' } }) satisfies unknown;`,
 	],
 	invalid: [
 		{
@@ -36,15 +27,9 @@ config.bot({ token: 't', locations: { base: 'src' } });`,
 			errors: [{ messageId: 'mustDefaultExport', data: { method: 'bot' } }],
 		},
 		{
-			// Assigned to a const — indirection is conservatively flagged.
+			// Indirection via const (http variant).
 			code: `import { config } from 'seyfert';
-const c = config.bot({ token: 't', locations: { base: 'src' } });`,
-			errors: [{ messageId: 'mustDefaultExport', data: { method: 'bot' } }],
-		},
-		{
-			// http variant in a bare statement.
-			code: `import { config } from 'seyfert';
-config.http({ token: 't', publicKey: 'p', applicationId: 'a', locations: { base: 'src' } });`,
+const c = config.http({ token: 't', publicKey: 'p', applicationId: 'a', locations: { base: 'src' } });`,
 			errors: [{ messageId: 'mustDefaultExport', data: { method: 'http' } }],
 		},
 	],

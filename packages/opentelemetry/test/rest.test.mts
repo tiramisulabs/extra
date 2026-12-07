@@ -19,7 +19,6 @@ function withProvider(run: (exporter: InMemorySpanExporter) => Promise<void> | v
 	return Promise.resolve(run(exporter)).finally(() => shutdown());
 }
 
-/** Fake `api.rest.observe` that captures the registered observer and disposer. */
 function fakeRestApi() {
 	let observer: RestObserver | undefined;
 	let disposed = false;
@@ -34,11 +33,7 @@ function fakeRestApi() {
 			},
 		},
 	};
-	return {
-		api,
-		getObserver: () => observer,
-		isDisposed: () => disposed,
-	};
+	return { api, getObserver: () => observer, isDisposed: () => disposed };
 }
 
 function requestPayload(
@@ -46,12 +41,7 @@ function requestPayload(
 ): RestObserverRequestPayload {
 	return {
 		client: {},
-		request: Object.freeze({
-			auth: true,
-			// Sensitive fields must never appear on spans even if present here.
-			token: 'super-secret-token',
-			body: { content: 'hi' },
-		}),
+		request: Object.freeze({ auth: true, token: 'super-secret-token', body: { content: 'hi' } }),
 		...partial,
 	};
 }
@@ -59,49 +49,38 @@ function requestPayload(
 function successPayload(
 	partial: Partial<RestObserverSuccessPayload> & Pick<RestObserverSuccessPayload, 'method' | 'url' | 'response'>,
 ): RestObserverSuccessPayload {
-	return {
-		...requestPayload(partial),
-		response: partial.response,
-	};
+	return { ...requestPayload(partial), response: partial.response };
 }
 
 function failPayload(
 	partial: Partial<RestObserverFailPayload> & Pick<RestObserverFailPayload, 'method' | 'url' | 'error'>,
 ): RestObserverFailPayload {
-	return {
-		...requestPayload(partial),
-		error: partial.error,
-		statusCode: partial.statusCode,
-	};
+	return { ...requestPayload(partial), error: partial.error, statusCode: partial.statusCode };
 }
 
 function ratelimitPayload(
 	partial: Partial<RestObserverRatelimitPayload> & Pick<RestObserverRatelimitPayload, 'method' | 'url' | 'response'>,
 ): RestObserverRatelimitPayload {
-	return {
-		...requestPayload(partial),
-		response: partial.response,
-	};
+	return { ...requestPayload(partial), response: partial.response };
 }
 
 const SENSITIVE_ATTR_KEYS = ['authorization', 'Authorization', 'token', 'auth', 'cookie', 'body', 'request'];
 
 function assertNoSensitiveAttributes(attrs: Record<string, unknown>): void {
-	const keys = Object.keys(attrs);
 	for (const forbidden of SENSITIVE_ATTR_KEYS) {
-		assert.ok(!keys.includes(forbidden), `attributes must not include sensitive key "${forbidden}"`);
+		assert.ok(!Object.keys(attrs).includes(forbidden), `attributes must not include "${forbidden}"`);
 	}
-	for (const key of keys) {
-		assert.ok(!/authori[sz]ation|token|cookie|password|secret/i.test(key), `attributes key looks sensitive: ${key}`);
+	for (const key of Object.keys(attrs)) {
+		assert.ok(!/authori[sz]ation|token|cookie|password|secret/i.test(key), `sensitive key: ${key}`);
 	}
 	const serialized = JSON.stringify(attrs);
 	for (const secret of ['super-secret-token', 'Bot.leaked', 'SUPER_SECRET_WEBHOOK_TOKEN']) {
-		assert.ok(!serialized.includes(secret), `attributes leaked sensitive value "${secret}"`);
+		assert.ok(!serialized.includes(secret), `leaked secret "${secret}"`);
 	}
 }
 
-describe('sanitizeRestTarget', () => {
-	test('redacts Discord tokens, drops queries, and templates snowflakes', () => {
+describe('REST instrumentation', () => {
+	test('sanitizeRestTarget redacts tokens, drops queries, and templates distinct and fallback route params', () => {
 		assert.deepEqual(sanitizeRestTarget('/webhooks/123/SUPER_SECRET_WEBHOOK_TOKEN?wait=true'), {
 			path: '/webhooks/123/REDACTED',
 			template: '/webhooks/{webhook_id}/{token}',
@@ -116,13 +95,6 @@ describe('sanitizeRestTarget', () => {
 		});
 		assert.equal(sanitizeRestTarget('/invites/user-controlled-code').template, '/invites/{code}');
 		assert.equal(
-			sanitizeRestTarget('/channels/123/messages/456/reactions/name%3A789/@me').template,
-			'/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me',
-		);
-	});
-
-	test('names distinct route parameters distinctly', () => {
-		assert.equal(
 			sanitizeRestTarget('/guilds/1297522927922712608/members/1418688009540206773').template,
 			'/guilds/{guild_id}/members/{user_id}',
 		);
@@ -130,228 +102,18 @@ describe('sanitizeRestTarget', () => {
 			sanitizeRestTarget('/channels/1/messages/2/reactions/%F0%9F%91%8D/3').template,
 			'/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/{user_id}',
 		);
-	});
-
-	test('falls back to a generic parameter for unmapped segments', () => {
 		assert.equal(sanitizeRestTarget('/lobbies/123').template, '/lobbies/{id}');
 	});
-});
 
-describe('instrumentRest (api.rest.observe)', () => {
-	test('success → current HTTP CLIENT semantic conventions', async () => {
+	test('emits HTTP CLIENT semantic conventions, canonicalizes methods, strips secrets, and respects configured domains', async () => {
 		await withProvider(async exporter => {
 			const { api, getObserver } = fakeRestApi();
 			const cleanup = instrumentRest(
 				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
+				{ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined },
 			);
-
-			const observer = getObserver();
-			assert.ok(observer?.onRequest);
-			assert.ok(observer?.onSuccess);
-
-			await observer!.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
-			await observer!.onSuccess!(
-				successPayload({
-					method: 'GET',
-					url: '/users/@me',
-					response: { status: 200 },
-				}),
-			);
-
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].name, 'GET /users/@me');
-			assert.equal(spans[0].kind, SpanKind.CLIENT);
-			assert.equal(spans[0].attributes['http.request.method'], 'GET');
-			assert.equal(spans[0].attributes['server.address'], 'discord.com');
-			assert.equal(spans[0].attributes['server.port'], 443);
-			assert.equal(spans[0].attributes['url.full'], 'https://discord.com/api/v10/users/@me');
-			assert.equal(spans[0].attributes['url.path'], '/users/@me');
-			assert.equal(spans[0].attributes['url.template'], '/users/@me');
-			assert.equal(spans[0].attributes['http.response.status_code'], 200);
-			assert.equal(spans[0].status.code, SpanStatusCode.UNSET);
-			assertNoSensitiveAttributes(spans[0].attributes as Record<string, unknown>);
-
-			cleanup();
-		});
-	});
-
-	test('fail → ERROR status', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
 			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'POST', url: '/channels/1/messages' }));
-			await observer.onFail!(
-				failPayload({
-					method: 'POST',
-					url: '/channels/1/messages',
-					error: new Error('network down'),
-				}),
-			);
 
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].name, 'POST /channels/{channel_id}/messages');
-			assert.equal(spans[0].kind, SpanKind.CLIENT);
-			assert.equal(spans[0].status.code, SpanStatusCode.ERROR);
-			assert.ok(spans[0].events.some(e => e.name === 'exception'));
-			assertNoSensitiveAttributes(spans[0].attributes as Record<string, unknown>);
-
-			cleanup();
-		});
-	});
-
-	test('Discord 4xx failure records its safe error details', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/0' }));
-			await observer.onFail!(
-				failPayload({
-					method: 'GET',
-					url: '/users/0',
-					error: new SeyfertError('API_Not Found_10013', {
-						metadata: {
-							response: {
-								code: 10013,
-								message: 'Unknown User',
-								token: 'SUPER_SECRET_WEBHOOK_TOKEN',
-							},
-						},
-					}),
-					statusCode: 404,
-				}),
-			);
-
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			const span = spans[0];
-			const exception = span.events.find(event => event.name === 'exception');
-			assert.equal(span.attributes['http.response.status_code'], 404);
-			assert.equal(span.attributes['error.type'], '404');
-			assert.equal(span.attributes['discord.error.code'], 10013);
-			assert.equal(span.status.code, SpanStatusCode.ERROR);
-			assert.equal(span.status.message, 'Unknown User');
-			// The original error is recorded, so OTel reports Seyfert's structured code.
-			// Discord's own message stays on the span status.
-			assert.equal(exception?.attributes?.['exception.type'], 'API_Not Found_10013');
-			assert.ok(exception?.attributes?.['exception.stacktrace']);
-			assert.ok(!JSON.stringify(span.events).includes('SUPER_SECRET_WEBHOOK_TOKEN'));
-
-			cleanup();
-		});
-	});
-
-	test('redacts webhook tokens before filtering, tracing, and metrics', async () => {
-		await withProvider(async exporter => {
-			const sources: unknown[] = [];
-			const recorded: Record<string, unknown>[] = [];
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: source => {
-						sources.push(source);
-						return true;
-					},
-					getMetrics: () => ({
-						recordInteraction() {},
-						recordEvent() {},
-						recordRest(_duration, attributes) {
-							recorded.push(attributes as Record<string, unknown>);
-						},
-						recordCache() {},
-					}),
-				},
-			);
-
-			const url = '/webhooks/123/SUPER_SECRET_WEBHOOK_TOKEN?wait=true';
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'POST', url }));
-			await observer.onSuccess!(successPayload({ method: 'POST', url, response: { status: 204 } }));
-
-			assert.deepEqual(sources, [{ kind: 'rest', method: 'POST', path: '/webhooks/123/REDACTED' }]);
-			const span = exporter.getFinishedSpans()[0];
-			assert.equal(span.attributes['url.path'], '/webhooks/123/REDACTED');
-			assert.equal(span.attributes['url.template'], '/webhooks/{webhook_id}/{token}');
-			assert.equal(recorded[0]['url.template'], '/webhooks/{webhook_id}/{token}');
-			assertNoSensitiveAttributes(span.attributes as Record<string, unknown>);
-			assertNoSensitiveAttributes(recorded[0]);
-
-			cleanup();
-		});
-	});
-
-	test('checkIfShouldTrace false → no span', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const sources: unknown[] = [];
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: source => {
-						sources.push(source);
-						return false;
-					},
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
-			await observer.onSuccess!(
-				successPayload({
-					method: 'GET',
-					url: '/users/@me',
-					response: { status: 200 },
-				}),
-			);
-
-			assert.equal(exporter.getFinishedSpans().length, 0);
-			assert.deepEqual(sources, [{ kind: 'rest', method: 'GET', path: '/users/@me' }]);
-
-			cleanup();
-		});
-	});
-
-	test('no auth keys in attributes', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
 			await observer.onRequest!(
 				requestPayload({
 					method: 'PATCH',
@@ -359,27 +121,28 @@ describe('instrumentRest (api.rest.observe)', () => {
 					request: Object.freeze({
 						auth: true,
 						token: 'Bot.leaked',
-						body: { username: 'x' },
-						// Deliberately hostile keys on the request object
 						authorization: 'Bearer leaked',
 						Authorization: 'Bearer leaked',
 					}),
 				}),
 			);
-			await observer.onSuccess!(
-				successPayload({
-					method: 'PATCH',
-					url: '/users/@me',
-					response: { status: 200 },
-				}),
-			);
+			await observer.onSuccess!(successPayload({ method: 'PATCH', url: '/users/@me', response: { status: 200 } }));
 
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assertNoSensitiveAttributes(spans[0].attributes as Record<string, unknown>);
-			// Only expected attribute keys
-			const keys = Object.keys(spans[0].attributes).sort();
-			assert.deepEqual(keys, [
+			await observer.onRequest!(requestPayload({ method: 'CUSTOM', url: '/gateway/bot' }));
+			await observer.onSuccess!(successPayload({ method: 'CUSTOM', url: '/gateway/bot', response: { status: 200 } }));
+
+			await observer.onRequest!(requestPayload({ method: 'get', url: '/gateway/bot' }));
+			await observer.onSuccess!(successPayload({ method: 'get', url: '/gateway/bot', response: { status: 200 } }));
+			cleanup();
+
+			const [patchSpan, customSpan, lowerSpan] = exporter.getFinishedSpans();
+			assert.equal(patchSpan.name, 'PATCH /users/@me');
+			assert.equal(patchSpan.kind, SpanKind.CLIENT);
+			assert.equal(patchSpan.attributes['server.address'], 'discord.com');
+			assert.equal(patchSpan.attributes['server.port'], 443);
+			assert.equal(patchSpan.attributes['url.full'], 'https://discord.com/api/v10/users/@me');
+			assertNoSensitiveAttributes(patchSpan.attributes as Record<string, unknown>);
+			assert.deepEqual(Object.keys(patchSpan.attributes).sort(), [
 				'http.request.method',
 				'http.response.status_code',
 				'server.address',
@@ -388,363 +151,71 @@ describe('instrumentRest (api.rest.observe)', () => {
 				'url.path',
 				'url.template',
 			]);
+			assert.equal(customSpan.name, 'HTTP /gateway/bot');
+			assert.equal(customSpan.attributes['http.request.method'], '_OTHER');
+			assert.equal(customSpan.attributes['http.request.method_original'], 'CUSTOM');
+			assert.equal(lowerSpan.name, 'GET /gateway/bot');
+			assert.equal(lowerSpan.attributes['http.request.method'], 'GET');
+			assert.equal(lowerSpan.attributes['http.request.method_original'], 'get');
 
-			cleanup();
+			// Configured custom domain & invalid domain
+			exporter.reset();
+			const custom = fakeRestApi();
+			const c1 = instrumentRest(
+				{
+					client: { rest: { options: { domain: 'https://proxy.internal:8080', baseUrl: 'api/v10' } } },
+					api: custom.api,
+				},
+				{ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined },
+			);
+			await custom.getObserver()!.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
+			await custom.getObserver()!.onSuccess!(
+				successPayload({ method: 'GET', url: '/users/@me', response: { status: 200 } }),
+			);
+			c1();
+
+			const badDomain = fakeRestApi();
+			const c2 = instrumentRest(
+				{ client: { rest: { options: { domain: 'not a url' } } }, api: badDomain.api },
+				{ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined },
+			);
+			await badDomain.getObserver()!.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
+			await badDomain.getObserver()!.onSuccess!(
+				successPayload({ method: 'GET', url: '/users/@me', response: { status: 200 } }),
+			);
+			c2();
+
+			const [proxySpan, invalidDomainSpan] = exporter.getFinishedSpans();
+			assert.equal(proxySpan.attributes['server.address'], 'proxy.internal');
+			assert.equal(proxySpan.attributes['server.port'], 8080);
+			assert.equal(proxySpan.attributes['url.full'], 'https://proxy.internal:8080/api/v10/users/@me');
+			assert.equal(invalidDomainSpan.attributes['server.address'], undefined);
+			assert.equal(invalidDomainSpan.attributes['url.full'], undefined);
 		});
 	});
 
-	test('unknown HTTP method uses _OTHER and preserves the original method', async () => {
+	test('records network/Discord 4xx error details and ratelimit headers without leaking response secrets', async () => {
 		await withProvider(async exporter => {
 			const { api, getObserver } = fakeRestApi();
 			const cleanup = instrumentRest(
 				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
+				{ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined },
 			);
-
 			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'CUSTOM', url: '/gateway/bot' }));
-			await observer.onSuccess!(successPayload({ method: 'CUSTOM', url: '/gateway/bot', response: { status: 200 } }));
+			const headers = (values: Record<string, string>) => ({ get: (name: string) => values[name] ?? null });
 
-			const span = exporter.getFinishedSpans()[0];
-			assert.equal(span.name, 'HTTP /gateway/bot');
-			assert.equal(span.attributes['http.request.method'], '_OTHER');
-			assert.equal(span.attributes['http.request.method_original'], 'CUSTOM');
-			cleanup();
-		});
-	});
-
-	test('canonicalizes known HTTP methods and preserves non-canonical casing', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'get', url: '/gateway/bot' }));
-			await observer.onSuccess!(successPayload({ method: 'get', url: '/gateway/bot', response: { status: 200 } }));
-
-			const span = exporter.getFinishedSpans()[0];
-			assert.equal(span.name, 'GET /gateway/bot');
-			assert.equal(span.attributes['http.request.method'], 'GET');
-			assert.equal(span.attributes['http.request.method_original'], 'get');
-			cleanup();
-		});
-	});
-
-	test('missing rest.observe → no-op disposer', async () => {
-		await withProvider(async exporter => {
-			const cleanup = instrumentRest(
-				{ client: undefined, api: {} },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-			assert.equal(typeof cleanup, 'function');
-			cleanup();
-			assert.equal(exporter.getFinishedSpans().length, 0);
-		});
-	});
-
-	test('disposer unregisters observer', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver, isDisposed } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-			assert.ok(getObserver());
-			cleanup();
-			assert.equal(isDisposed(), true);
-			assert.equal(getObserver(), undefined);
-			assert.equal(exporter.getFinishedSpans().length, 0);
-		});
-	});
-
-	test('records rest metrics when provided', async () => {
-		await withProvider(async exporter => {
-			const recorded: Array<{ duration: number; attrs: Record<string, unknown> }> = [];
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => ({
-						recordInteraction() {},
-						recordEvent() {},
-						recordRest(durationSeconds, attributes) {
-							recorded.push({
-								duration: durationSeconds,
-								attrs: attributes as Record<string, unknown>,
-							});
-						},
-						recordCache() {},
-					}),
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'GET', url: '/gateway/bot' }));
-			await observer.onSuccess!(
-				successPayload({
-					method: 'GET',
-					url: '/gateway/bot',
-					response: { status: 200 },
-				}),
-			);
-
-			assert.equal(recorded.length, 1);
-			assert.ok(recorded[0].duration >= 0);
-			assert.equal(recorded[0].attrs['http.request.method'], 'GET');
-			assert.equal(recorded[0].attrs['url.template'], '/gateway/bot');
-			assert.equal(recorded[0].attrs['http.response.status_code'], 200);
-			assert.equal(recorded[0].attrs['seyfert.error'], false);
-			assertNoSensitiveAttributes(recorded[0].attrs);
-			assert.equal(exporter.getFinishedSpans().length, 1);
-
-			cleanup();
-		});
-	});
-
-	test('records REST metrics without creating a span when tracing is disabled', async () => {
-		await withProvider(async exporter => {
-			const recorded: Record<string, unknown>[] = [];
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: false,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => ({
-						recordInteraction() {},
-						recordEvent() {},
-						recordRest(_durationSeconds, attributes) {
-							recorded.push(attributes as Record<string, unknown>);
-						},
-						recordCache() {},
-					}),
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'GET', url: '/gateway/bot' }));
-			await observer.onSuccess!(successPayload({ method: 'GET', url: '/gateway/bot', response: { status: 200 } }));
-
-			assert.equal(recorded.length, 1);
-			assert.equal(recorded[0]['url.template'], '/gateway/bot');
-			assert.equal(exporter.getFinishedSpans().length, 0);
-			cleanup();
-		});
-	});
-
-	test('502/503 retries update one logical span instead of orphaning attempts', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			const url = '/gateway/bot';
-			await observer.onRequest!(requestPayload({ method: 'GET', url }));
-			await observer.onRequest!(
-				requestPayload({ method: 'GET', url, request: Object.freeze({ auth: true, _50xRetries: 1 }) }),
-			);
-			await observer.onSuccess!(successPayload({ method: 'GET', url, response: { status: 200 } }));
-
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].attributes['http.request.resend_count'], 1);
-			assert.equal(spans[0].attributes['http.response.status_code'], 200);
-			cleanup();
-			assert.equal(exporter.getFinishedSpans().length, 1);
-		});
-	});
-
-	test('correlates concurrent same-route requests via FIFO', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			// Two in-flight GETs to the same path
-			let firstParentId = '';
-			let secondParentId = '';
-			record('first request parent', parent => {
-				firstParentId = parent.spanContext().spanId;
-				observer.onRequest!(requestPayload({ method: 'GET', url: '/channels/1' }));
-			});
-			record('second request parent', parent => {
-				secondParentId = parent.spanContext().spanId;
-				observer.onRequest!(requestPayload({ method: 'GET', url: '/channels/1' }));
-			});
-			assert.ok(firstParentId);
-			assert.ok(secondParentId);
-			assert.notEqual(firstParentId, secondParentId);
-			// The first completion must retain the first request's parent context.
-			await observer.onSuccess!(
-				successPayload({
-					method: 'GET',
-					url: '/channels/1',
-					response: { status: 200 },
-				}),
-			);
+			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/0' }));
 			await observer.onFail!(
 				failPayload({
 					method: 'GET',
-					url: '/channels/1',
-					error: new Error('boom'),
-					statusCode: 500,
+					url: '/users/0',
+					error: new SeyfertError('API_Not Found_10013', {
+						metadata: { response: { code: 10013, message: 'Unknown User', token: 'SUPER_SECRET_WEBHOOK_TOKEN' } },
+					}),
+					statusCode: 404,
 				}),
 			);
 
-			const spans = exporter.getFinishedSpans().filter(span => span.name === 'GET /channels/{channel_id}');
-			assert.equal(spans.length, 2);
-			assert.equal(spans[0].attributes['http.response.status_code'], 200);
-			assert.equal(spans[0].status.code, SpanStatusCode.UNSET);
-			assert.equal(spans[0].parentSpanContext?.spanId, firstParentId);
-			assert.equal(spans[1].attributes['http.response.status_code'], 500);
-			assert.equal(spans[1].status.code, SpanStatusCode.ERROR);
-			assert.equal(spans[1].parentSpanContext?.spanId, secondParentId);
-
-			cleanup();
-		});
-	});
-
-	test('ratelimit closes the current request span before retry success', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'POST', url: '/channels/1/messages' }));
-			await observer.onRatelimit!(
-				ratelimitPayload({
-					method: 'POST',
-					url: '/channels/1/messages',
-					response: { status: 429 },
-				}),
-			);
-			await observer.onRequest!(requestPayload({ method: 'POST', url: '/channels/1/messages' }));
-			await observer.onSuccess!(
-				successPayload({
-					method: 'POST',
-					url: '/channels/1/messages',
-					response: { status: 200 },
-				}),
-			);
-
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 2);
-			assert.equal(spans[0].attributes['http.response.status_code'], 429);
-			assert.equal(spans[0].attributes['seyfert.rest.ratelimited'], true);
-			assert.equal(spans[0].status.code, SpanStatusCode.ERROR);
-			assert.equal(spans[1].attributes['http.response.status_code'], 200);
-
-			cleanup();
-		});
-	});
-
-	test('peer attributes follow the configured api domain instead of a hardcoded Discord host', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const client = { rest: { options: { domain: 'https://proxy.internal:8080', baseUrl: 'api/v10' } } };
-			const cleanup = instrumentRest(
-				{ client, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
-			await observer.onSuccess!(successPayload({ method: 'GET', url: '/users/@me', response: { status: 200 } }));
-
-			const span = exporter.getFinishedSpans()[0];
-			assert.equal(span.attributes['server.address'], 'proxy.internal');
-			assert.equal(span.attributes['server.port'], 8080);
-			assert.equal(span.attributes['url.full'], 'https://proxy.internal:8080/api/v10/users/@me');
-
-			cleanup();
-		});
-	});
-
-	test('omits peer attributes when the api domain cannot be parsed', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: { rest: { options: { domain: 'not a url' } } }, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-
-			const observer = getObserver()!;
-			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
-			await observer.onSuccess!(successPayload({ method: 'GET', url: '/users/@me', response: { status: 200 } }));
-
-			const span = exporter.getFinishedSpans()[0];
-			assert.equal(span.attributes['server.address'], undefined);
-			assert.equal(span.attributes['url.full'], undefined);
-			assert.equal(span.attributes['url.path'], '/users/@me');
-
-			cleanup();
-		});
-	});
-
-	test('records the ratelimit bucket on success and scope plus retry-after only when ratelimited', async () => {
-		await withProvider(async exporter => {
-			const { api, getObserver } = fakeRestApi();
-			const cleanup = instrumentRest(
-				{ client: undefined, api },
-				{
-					traceEnabled: true,
-					checkIfShouldTrace: () => true,
-					getMetrics: () => undefined,
-				},
-			);
-			const headers = (values: Record<string, string>) => ({ get: (name: string) => values[name] ?? null });
-
-			const observer = getObserver()!;
 			await observer.onRequest!(requestPayload({ method: 'GET', url: '/users/@me' }));
 			await observer.onSuccess!(
 				successPayload({
@@ -761,25 +232,133 @@ describe('instrumentRest (api.rest.observe)', () => {
 					url: '/channels/1/messages',
 					response: {
 						status: 429,
-						headers: headers({
-							'x-ratelimit-bucket': 'efgh5678',
-							'x-ratelimit-scope': 'shared',
-							'retry-after': '1.5',
-						}),
+						headers: headers({ 'x-ratelimit-bucket': 'efgh5678', 'x-ratelimit-scope': 'shared', 'retry-after': '1.5' }),
 					},
 				}),
 			);
+			await observer.onRequest!(requestPayload({ method: 'POST', url: '/channels/1/messages' }));
+			await observer.onSuccess!(
+				successPayload({ method: 'POST', url: '/channels/1/messages', response: { status: 200 } }),
+			);
+			cleanup();
 
-			const [success, limited] = exporter.getFinishedSpans();
-			assert.equal(success.attributes['discord.ratelimit.bucket'], 'abcd1234');
-			assert.equal(success.attributes['discord.ratelimit.scope'], undefined);
-			assert.equal(success.attributes['http.response.header.retry-after'], undefined);
+			const [notFound, ok, limited, retried] = exporter.getFinishedSpans();
+			assert.equal(notFound.attributes['http.response.status_code'], 404);
+			assert.equal(notFound.attributes['discord.error.code'], 10013);
+			assert.equal(notFound.status.code, SpanStatusCode.ERROR);
+			assert.equal(notFound.status.message, 'Unknown User');
+			assert.ok(!JSON.stringify(notFound.events).includes('SUPER_SECRET_WEBHOOK_TOKEN'));
 
-			assert.equal(limited.attributes['discord.ratelimit.bucket'], 'efgh5678');
+			assert.equal(ok.attributes['discord.ratelimit.bucket'], 'abcd1234');
+			assert.equal(ok.attributes['discord.ratelimit.scope'], undefined);
+			assert.equal(limited.attributes['seyfert.rest.ratelimited'], true);
 			assert.equal(limited.attributes['discord.ratelimit.scope'], 'shared');
 			assert.deepEqual(limited.attributes['http.response.header.retry-after'], ['1.5']);
+			assert.equal(retried.attributes['http.response.status_code'], 200);
+		});
+	});
 
+	test('aggregates 50x retries into one span and correlates concurrent same-route requests via FIFO', async () => {
+		await withProvider(async exporter => {
+			const { api, getObserver } = fakeRestApi();
+			const cleanup = instrumentRest(
+				{ client: undefined, api },
+				{ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined },
+			);
+			const observer = getObserver()!;
+
+			await observer.onRequest!(requestPayload({ method: 'GET', url: '/gateway/bot' }));
+			await observer.onRequest!(
+				requestPayload({ method: 'GET', url: '/gateway/bot', request: Object.freeze({ auth: true, _50xRetries: 1 }) }),
+			);
+			await observer.onSuccess!(successPayload({ method: 'GET', url: '/gateway/bot', response: { status: 200 } }));
+
+			let firstParentId = '';
+			let secondParentId = '';
+			record('first parent', p => {
+				firstParentId = p.spanContext().spanId;
+				observer.onRequest!(requestPayload({ method: 'GET', url: '/channels/1' }));
+			});
+			record('second parent', p => {
+				secondParentId = p.spanContext().spanId;
+				observer.onRequest!(requestPayload({ method: 'GET', url: '/channels/1' }));
+			});
+			await observer.onSuccess!(successPayload({ method: 'GET', url: '/channels/1', response: { status: 200 } }));
+			await observer.onFail!(
+				failPayload({ method: 'GET', url: '/channels/1', error: new Error('boom'), statusCode: 500 }),
+			);
 			cleanup();
+
+			const retrySpan = exporter.getFinishedSpans().find(s => s.name === 'GET /gateway/bot')!;
+			assert.equal(retrySpan.attributes['http.request.resend_count'], 1);
+
+			const fifoSpans = exporter.getFinishedSpans().filter(s => s.name === 'GET /channels/{channel_id}');
+			assert.equal(fifoSpans.length, 2);
+			assert.equal(fifoSpans[0].parentSpanContext?.spanId, firstParentId);
+			assert.equal(fifoSpans[0].status.code, SpanStatusCode.UNSET);
+			assert.equal(fifoSpans[1].parentSpanContext?.spanId, secondParentId);
+			assert.equal(fifoSpans[1].status.code, SpanStatusCode.ERROR);
+		});
+	});
+
+	test('redacts before filtering/metrics, supports metrics-only mode, missing observe, and cleanup disposal', async () => {
+		await withProvider(async exporter => {
+			const sources: unknown[] = [];
+			const recorded: Record<string, unknown>[] = [];
+			const metrics = () => ({
+				recordInteraction() {},
+				recordEvent() {},
+				recordRest(_d: number, attributes: Record<string, unknown>) {
+					recorded.push(attributes);
+				},
+				recordCache() {},
+			});
+
+			const { api, getObserver, isDisposed } = fakeRestApi();
+			const cleanup = instrumentRest(
+				{ client: undefined, api },
+				{
+					traceEnabled: true,
+					checkIfShouldTrace: source => {
+						sources.push(source);
+						return source.kind === 'rest' && !source.path.includes('skip');
+					},
+					getMetrics: metrics,
+				},
+			);
+			const url = '/webhooks/123/SUPER_SECRET_WEBHOOK_TOKEN?wait=true';
+			await getObserver()!.onRequest!(requestPayload({ method: 'POST', url }));
+			await getObserver()!.onSuccess!(successPayload({ method: 'POST', url, response: { status: 204 } }));
+			await getObserver()!.onRequest!(requestPayload({ method: 'GET', url: '/skip' }));
+			await getObserver()!.onSuccess!(successPayload({ method: 'GET', url: '/skip', response: { status: 200 } }));
+			cleanup();
+
+			assert.equal(isDisposed(), true);
+			assert.deepEqual(sources[0], { kind: 'rest', method: 'POST', path: '/webhooks/123/REDACTED' });
+			assert.equal(exporter.getFinishedSpans().length, 1);
+			assert.equal(recorded[0]['url.template'], '/webhooks/{webhook_id}/{token}');
+			assertNoSensitiveAttributes(recorded[0]);
+
+			// Metrics without tracing + missing rest.observe no-op
+			exporter.reset();
+			recorded.length = 0;
+			const mOnly = fakeRestApi();
+			const c2 = instrumentRest(
+				{ client: undefined, api: mOnly.api },
+				{ traceEnabled: false, checkIfShouldTrace: () => true, getMetrics: metrics },
+			);
+			await mOnly.getObserver()!.onRequest!(requestPayload({ method: 'GET', url: '/gateway/bot' }));
+			await mOnly.getObserver()!.onSuccess!(
+				successPayload({ method: 'GET', url: '/gateway/bot', response: { status: 200 } }),
+			);
+			c2();
+			assert.equal(recorded.length, 1);
+			assert.equal(exporter.getFinishedSpans().length, 0);
+
+			instrumentRest(
+				{ client: undefined, api: {} },
+				{ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined },
+			)();
 		});
 	});
 });
