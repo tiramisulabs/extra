@@ -430,6 +430,7 @@ describe('one error model, one predicate', () => {
 			() => undefined,
 			(reason: unknown) => reason,
 		);
+		expect(isDiscordError(catalogError, { status: 404, code: DiscordErrors.UnknownChannel.code })).toBe(true);
 		expect((catalogError as Error).message).toContain('Unknown Channel');
 		expect(discordErrorDetail(catalogError)).toBe('Unknown Channel');
 
