@@ -48,7 +48,6 @@ This monorepo contains the `@slipher/*` packages maintained alongside Seyfert. E
 | [`@slipher/testing`](./packages/testing) | Runner-agnostic fixtures and an in-process mock bot. | [Testing](https://seyfert.dev/docs/testing) |
 | [`@slipher/lab`](./packages/lab) | Simulated Discord workspace where agents and developers drive a real bot and record replayable checkpoints. | — |
 | [`@slipher/lab-ui`](./packages/lab-ui) | Prebuilt Discord-like browser interface for `@slipher/lab` sessions. | — |
-| [`@slipher/eslint-plugin`](./packages/eslint-plugin) | Type-aware ESLint rules for Seyfert applications. | [ESLint](https://seyfert.dev/docs/recipes/eslint) |
 | [`@slipher/watcher`](./packages/watcher) | Development hot reload while keeping the gateway process alive. | [Hot reload](https://seyfert.dev/docs/recipes/hot-reload) |
 | [`@slipher/chartjs`](./packages/chartjs) | Render Chart.js configurations to image buffers with `@napi-rs/canvas`. | [Chart.js](https://seyfert.dev/docs/plugins/official/chartjs) |
 
