@@ -1,6 +1,6 @@
 {
 	"name": "@slipher/opentelemetry",
-	"version": "1.0.0",
+	"version": "2.2.0",
 	"private": false,
 	"license": "MIT",
 	"publishConfig": {
@@ -41,7 +41,7 @@
 		"@opentelemetry/sdk-trace-base": "^2.0.0",
 		"@slipher/testing": "workspace:*",
 		"@types/node": "^26.0.1",
-		"seyfert": "5.1.0",
+		"seyfert": "6.0.0",
 		"typescript": "^6.0.3"
 	},
 	"peerDependencies": {

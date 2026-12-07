@@ -91,3 +91,11 @@ export function interactionSpanName(kind: InteractionKind, context: unknown): st
 
 	return `${kind} ${handlerName(source.command, context) ?? 'unknown'}`;
 }
+
+export function collectorSpanName(kind: 'component' | 'modal', interaction: unknown): string {
+	const source = asRecord(interaction);
+	const nested = asRecord(source.interaction);
+	const customId = source.customId ?? nested.customId;
+	const family = typeof customId === 'string' ? customId.split(':', 1)[0] : undefined;
+	return family ? `${kind} collector ${family}` : `${kind} collector`;
+}

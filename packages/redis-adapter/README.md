@@ -5,8 +5,9 @@ relationship membership supplied by Seyfert; the removed `addToRelationship` and
 part of this API.
 
 The package requires Redis 8.0 or newer and Seyfert `5.1.0` or a later release containing [the final atomic adapter
-contract](https://github.com/tiramisulabs/seyfert/pull/439). The workspace uses that stable release, and the affected
-packages require it as their peer dependency minimum. Older Seyfert versions use incompatible split-write signatures.
+contract](https://github.com/tiramisulabs/seyfert/pull/439). The workspace validates the stable 5.2.0 release;
+the affected packages retain 5.1.0 as their peer dependency minimum. Older Seyfert versions use incompatible split-write
+signatures.
 
 ## Basic adapter
 
@@ -76,6 +77,31 @@ The Redis server clock selects expiring writes' absolute deadline, avoiding appl
 `message` values illustrate why the relationship is explicit: a value can be stored under `message.<message id>` while
 its relationship is `message.<channel id>`. Relationship methods therefore return stored logical keys instead of
 reconstructing them from the relationship field.
+
+## Atomic numeric increments
+
+Both adapters provide `increment(key, field, delta, { min? })` for Seyfert's optional
+[atomic increment capability](https://github.com/tiramisulabs/seyfert/pull/477):
+
+```ts
+await adapter.increment('guild.123', 'member_count', -1, { min: 0 });
+```
+
+One Lua operation reads and updates only the encoded numeric field, without fetching or decoding the whole record.
+It returns the updated number, or `undefined` without writing when the record is missing/expired, is an array, or the
+field is missing or nonnumeric. Delta and minimum must be finite; a nonfinite result rejects before mutation.
+Fractional values retain JavaScript double precision. Other fields and the stored relationship owner are preserved.
+
+A successful increment uses the normal patch expiration policy for the value, relationship, and reverse lookup.
+No-ops and validation failures do not refresh TTL. `ExpirableRedisAdapter` invalidates its on-demand entry and pending
+read/write snapshots; the next read fetches current state instead of returning the old counter. It does not fetch the
+full record to warm the local cache during an increment. The existing cross-process on-demand caching limitation
+still applies.
+
+Concurrent increments from independent clients are atomic. Gateway member-count tracking still requires one gateway
+writer per guild to order joins/leaves with snapshots and deletion. Automatic use by Seyfert requires a release
+containing that capability; existing supported releases can call the method directly, without a dependency or storage migration.
+As with other writes, an uncertain connection error is not retried: Redis may already have committed the increment.
 
 ## Expiration and per-resource caching
 

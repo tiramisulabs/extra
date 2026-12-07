@@ -133,6 +133,10 @@ export const Routes = {
 		method: 'GET',
 		route: '/guilds/:guildId/members/:userId',
 	}),
+	searchMembers: defineRoute<never, API.RESTGetAPIGuildMembersSearchResult>()({
+		method: 'GET',
+		route: '/guilds/:guildId/members/search',
+	}),
 	fetchGuild: defineRoute<never, API.RESTGetAPIGuildResult>()({
 		method: 'GET',
 		route: '/guilds/:guildId',
@@ -278,7 +282,7 @@ export const Routes = {
 	}),
 	bulkBan: defineRoute<API.RESTPostAPIGuildBulkBanJSONBody, API.RESTPostAPIGuildBulkBanResult>()({
 		method: 'POST',
-		route: '/guilds/:guildId/bulk-bans',
+		route: '/guilds/:guildId/bulk-ban',
 	}),
 	bulkBanSingular: defineRoute<API.RESTPostAPIGuildBulkBanJSONBody, API.RESTPostAPIGuildBulkBanResult>()({
 		method: 'POST',
@@ -479,6 +483,7 @@ export const ROUTE_COVERAGE = {
 	fetchChannel: 'handled',
 	fetchMembers: 'handled',
 	fetchMember: 'handled',
+	searchMembers: 'handled',
 	fetchGuild: 'handled',
 	fetchUser: 'handled',
 	fetchOriginalResponse: 'handled',

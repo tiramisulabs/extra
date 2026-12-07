@@ -118,50 +118,8 @@ export interface WorldData {
 	data?: Record<string, unknown>;
 }
 
-type GuildRelatedCacheResource = {
-	namespace?: string;
-	hashId?: (id: string) => string;
-	adapter?: {
-		bulkSet?: (entries: ([string, unknown] | [string, unknown, [string, string]])[]) => unknown;
-	};
-	addToRelationship?: (id: string[], guildId: string) => unknown;
-	parse?: (data: Record<string, unknown>, id: string, guildId: string) => unknown;
-};
-
-function needsNamespaceAlias(
-	resource: GuildRelatedCacheResource | undefined,
-	id: string,
-): resource is GuildRelatedCacheResource {
-	const namespace = resource?.namespace;
-	// Seyfert 5.0 treats an ID starting with the namespace as already hashed; 5.1 hashes it correctly.
-	return typeof namespace === 'string' && id.startsWith(namespace) && resource?.hashId?.(id) !== `${namespace}.${id}`;
-}
-
-/** Seyfert 5.1 dropped `addToRelationship`; its `bulkSet` takes the guild relationship in each entry instead. */
-function usesRelationshipEntries(resource: GuildRelatedCacheResource): boolean {
-	return typeof resource.addToRelationship !== 'function';
-}
-
-async function writeNamespaceAlias(
-	resource: GuildRelatedCacheResource | undefined,
-	id: string,
-	guildId: string,
-	data: Record<string, unknown>,
-): Promise<void> {
-	if (!needsNamespaceAlias(resource, id)) return;
-	const aliasKey = `${resource.namespace}.${id}`;
-	const parsed = resource.parse?.({ ...data }, id, guildId) ?? { ...data, id, guild_id: guildId };
-	const entry: [string, unknown] | [string, unknown, [string, string]] = usesRelationshipEntries(resource)
-		? [aliasKey, parsed, [`${resource.namespace}.${guildId}`, id]]
-		: [aliasKey, parsed];
-	await Promise.resolve(resource.adapter?.bulkSet?.([entry]));
-}
-
 export async function seedCachedRole(client: UsingClient, guildId: string, role: ApiRole): Promise<void> {
 	await client.cache.roles?.set(CacheFrom.Test, role.id, guildId, role);
-	await writeNamespaceAlias(client.cache.roles as GuildRelatedCacheResource | undefined, role.id, guildId, {
-		...(role as unknown as Record<string, unknown>),
-	});
 }
 
 export type ChannelOverwriteInput = {

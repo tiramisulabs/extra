@@ -1,6 +1,6 @@
 {
 	"name": "@slipher/proxy",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"private": false,
 	"license": "MIT",
 	"publishConfig": {
@@ -36,7 +36,7 @@
 	},
 	"devDependencies": {
 		"@types/node": "^26.0.1",
-		"seyfert": "^5.0.0",
+		"seyfert": "6.0.0",
 		"typescript": "^6.0.3"
 	},
 	"peerDependencies": {

@@ -6,8 +6,9 @@ import {
 	SpanKind,
 	SpanStatusCode,
 } from '@opentelemetry/api';
+import { collectorSpanName } from '../attributes';
 import type { InteractionContextScope } from '../context-scope';
-import { currentInteractionFlow, type InteractionFlowCarrier, withInteractionFlow } from '../flow';
+import { currentInteractionFlow, FlowSpan, type InteractionFlowCarrier, withInteractionFlow } from '../flow';
 import type { TraceSource } from '../options';
 import { getCurrentSpan, getTracer } from '../trace-api';
 import type { InstrumentTarget } from './deps';
@@ -38,8 +39,14 @@ export interface InteractionApi {
 	};
 }
 
+/**
+ * Every wrapper this module installed, so a second setup on the same client cannot
+ * wrap a wrapper. Keyed by function identity, so nothing is shared between clients.
+ */
+const otelWrappedMiddlewares = new WeakSet<MiddlewareHandler>();
+
 /** Open lifecycle child spans, keyed by interaction context. */
-const openChildren = new WeakMap<object, Span>();
+const openChildren = new WeakMap<object, { name: string; span: Span }>();
 
 export type InteractionFailurePhase = 'options' | 'middlewares' | 'run';
 
@@ -94,7 +101,7 @@ function middlewareFailure(error: unknown, metadata: unknown): InteractionFailur
 function endChild(context: unknown): void {
 	const key = asContextKey(context);
 	if (!key) return;
-	const span = openChildren.get(key);
+	const span = openChildren.get(key)?.span;
 	if (!span) return;
 	try {
 		span.end();
@@ -104,13 +111,17 @@ function endChild(context: unknown): void {
 	openChildren.delete(key);
 }
 
-function beginChild(context: unknown, name: string): Span | undefined {
+function beginChild(
+	context: unknown,
+	name: string,
+	parentContext?: ReturnType<typeof otelContext.active>,
+): Span | undefined {
 	const key = asContextKey(context);
 	if (!key) return undefined;
 	endChild(key);
 	try {
-		const span = getTracer().startSpan(name);
-		openChildren.set(key, span);
+		const span = getTracer().startSpan(name, {}, parentContext);
+		openChildren.set(key, { name, span });
 		return span;
 	} catch {
 		// never throw from instrumentation
@@ -121,7 +132,7 @@ function beginChild(context: unknown, name: string): Span | undefined {
 function failChild(context: unknown, error: unknown): void {
 	const key = asContextKey(context);
 	if (!key) return;
-	const span = openChildren.get(key);
+	const span = openChildren.get(key)?.span;
 	if (!span) return;
 	try {
 		const err = error instanceof Error ? error : new Error(String(error));
@@ -190,6 +201,12 @@ function createCommandHooks(deps: InteractionInstrumentDeps) {
 			beginChild(context, 'Middlewares');
 		}),
 		onAfterRun: safeHook((context: unknown, error: unknown) => {
+			if (error !== undefined && error !== null) {
+				const key = asContextKey(context);
+				if (key && !failures.has(key)) {
+					recordFailure(context, { phase: 'run', errorType: errorTypeOf(error) });
+				}
+			}
 			if (!shouldTrace(deps, 'command', context)) return;
 			endChild(context);
 			if (error !== undefined && error !== null) annotateRootError(error);
@@ -232,6 +249,12 @@ function createComponentHooks(kind: 'component' | 'modal', deps: InteractionInst
 			beginChild(context, 'Middlewares');
 		}),
 		onAfterRun: safeHook((context: unknown, error: unknown) => {
+			if (error !== undefined && error !== null) {
+				const key = asContextKey(context);
+				if (key && !failures.has(key)) {
+					recordFailure(context, { phase: 'run', errorType: errorTypeOf(error) });
+				}
+			}
 			if (!shouldTrace(deps, kind, context)) return;
 			endChild(context);
 			if (error !== undefined && error !== null) annotateRootError(error);
@@ -273,7 +296,7 @@ type MiddlewareInvocation = {
 	[key: string]: unknown;
 };
 
-type MiddlewareHandler = (middle: MiddlewareInvocation) => unknown;
+type MiddlewareHandler = (middle: MiddlewareInvocation, ...rest: unknown[]) => unknown;
 
 type MiddlewareClient = {
 	middlewares?: Record<string, MiddlewareHandler>;
@@ -290,7 +313,7 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 	return typeof (value as { then?: unknown }).then === 'function';
 }
 
-function endSpanAfterResult(span: Span, result: unknown): unknown {
+function endSpanAfterResult<Result>(span: Span, result: Result): Result | Promise<Awaited<Result>> {
 	if (!isPromiseLike(result)) {
 		span.end();
 		return result;
@@ -308,6 +331,64 @@ function endSpanAfterResult(span: Span, result: unknown): unknown {
 	);
 }
 
+function traceMiddleware<Invocation extends MiddlewareInvocation, Result>(
+	name: string,
+	middle: Invocation,
+	run: (middle: Invocation) => Result,
+	deps: InteractionInstrumentDeps,
+	ensurePhase = false,
+): Result | Promise<Awaited<Result>> {
+	const key = asContextKey(middle.context);
+	const phase = key ? openChildren.get(key) : undefined;
+	if ((!phase && !ensurePhase) || !shouldTrace(deps, detectMiddlewareKind(middle.context), middle.context)) {
+		return run(middle);
+	}
+
+	let phaseSpan = phase?.span;
+	if (ensurePhase && phase?.name !== 'Middlewares') {
+		// A handler's own lifecycle hook can replace the default that opens this phase.
+		const root = currentInteractionFlow()?.spanContext;
+		phaseSpan = root
+			? beginChild(middle.context, 'Middlewares', otelTrace.setSpanContext(otelContext.active(), root))
+			: undefined;
+	}
+	if (!phaseSpan) return run(middle);
+
+	const phaseContext = otelTrace.setSpan(otelContext.active(), phaseSpan);
+	const next = middle.next;
+	const instrumentedMiddle =
+		typeof next === 'function'
+			? {
+					...middle,
+					next: (...args: unknown[]) =>
+						otelContext.with(otelTrace.setSpan(otelContext.active(), phaseSpan), () => next(...args)),
+				}
+			: middle;
+
+	return otelContext.with(phaseContext, () =>
+		getTracer().startActiveSpan(`middleware ${name}`, span => {
+			try {
+				return endSpanAfterResult(span, run(instrumentedMiddle));
+			} catch (error) {
+				markSpanError(span, error);
+				span.end();
+				throw error;
+			}
+		}),
+	);
+}
+
+type MiddlewareWrapApi = {
+	middlewares?: {
+		wrap?: (
+			wrapper: (
+				middle: MiddlewareInvocation & { name: string },
+				run: (middle: MiddlewareInvocation & { name: string }) => void | PromiseLike<void>,
+			) => void | PromiseLike<void>,
+		) => () => void;
+	};
+};
+
 function detectMiddlewareKind(context: unknown): InteractionHandlerKind {
 	if (context === null || typeof context !== 'object') return 'command';
 	const candidate = context as { isComponent?: () => boolean; isModal?: () => boolean };
@@ -320,70 +401,112 @@ function detectMiddlewareKind(context: unknown): InteractionHandlerKind {
 	return 'command';
 }
 
+/** Shape of the plugin bookkeeping this module reads off the client, all optional. */
+type PluginOwnedMiddlewareClient = {
+	plugins?: { diagnostics?: readonly { middlewares?: readonly string[] }[] };
+	/** @internal Seyfert's own registry; untyped, so it is read defensively. */
+	pluginRegistry?: { installedMiddlewares?: { keys?: () => Iterable<string> } };
+};
+
 /**
- * Wrap registered Seyfert middleware functions with individually named spans.
+ * Names in `client.middlewares` that a Seyfert plugin contributed.
  *
- * Known limitation — plugin setup runs at `BaseClient.start()` before
- * `installPluginMiddlewares` reassigns `client.middlewares` to a fresh object:
- * - middlewares registered via `setServices` before `start()` are wrapped, and the
- *   wrapped functions survive because the reassignment spreads them forward;
- * - middlewares contributed by plugins are installed afterwards and stay untraced;
- * - cleanup targets the original object, so teardown does not unwrap the live registry.
+ * Seyfert's `installPluginMiddlewares` only carries an entry forward as
+ * bot-owned when it is *not* the exact function a plugin installed, so replacing
+ * one of these makes the owning plugin re-add it and throw
+ * `Middleware "<name>" is already registered.` Two sources are unioned: the
+ * public `client.plugins.diagnostics` snapshot (which lists both statically
+ * declared and `api.middlewares.add` contributions, but caps each list at 50),
+ * and the names in Seyfert's internal `installedMiddlewares` map. Either one
+ * missing is fine; a name reported by either is left alone.
+ */
+function pluginContributedMiddlewareNames(client: unknown): Set<string> {
+	const names = new Set<string>();
+	if (client === null || typeof client !== 'object') return names;
+	const candidate = client as PluginOwnedMiddlewareClient;
+
+	try {
+		for (const diagnostic of candidate.plugins?.diagnostics ?? []) {
+			for (const name of diagnostic?.middlewares ?? []) {
+				if (typeof name === 'string') names.add(name);
+			}
+		}
+	} catch {
+		// Diagnostics are a live getter; never let it break setup.
+	}
+
+	try {
+		const installed = candidate.pluginRegistry?.installedMiddlewares;
+		if (typeof installed?.keys === 'function') {
+			for (const name of installed.keys()) {
+				if (typeof name === 'string') names.add(name);
+			}
+		}
+	} catch {
+		// Internal registry shape is not part of Seyfert's public API.
+	}
+
+	return names;
+}
+
+/**
+ * Trace each middleware invocation through Seyfert's wrapper API when available.
  *
- * Moving this to the `plugins:setupComplete` hook would fix all three.
+ * On older releases this falls back to wrapping bot-owned registry entries.
+ * Plugin-contributed middlewares are skipped on that path.
+ * `installPluginMiddlewares` already runs in the `Client` constructor, so they are
+ * present in `client.middlewares` by the time this runs — but Seyfert compares them
+ * by identity on every reinstall (`start()`, `refreshPluginContributions()`), and a
+ * wrapper fails that check, making the owning plugin re-add the middleware and throw
+ * `Middleware "<name>" is already registered.`. Plugin middlewares inherit
+ * the active span. A wrapped bot middleware's `next()` makes the
+ * `Middlewares` phase span active for the rest of that chain.
+ *
+ * Middlewares the bot registered itself (`setServices`) are wrapped in place: Seyfert
+ * carries those forward across reinstalls. Teardown unwraps on the live
+ * `client.middlewares` object, which Seyfert may have replaced since setup, and only
+ * for entries still holding this plugin's wrapper.
  */
 export function instrumentInteractionMiddlewares(
 	target: InstrumentTarget,
 	deps: InteractionInstrumentDeps,
 ): () => void {
+	const api = target.api as MiddlewareWrapApi | undefined;
+	if (typeof api?.middlewares?.wrap === 'function') {
+		return api.middlewares.wrap((middle, run) => traceMiddleware(middle.name, middle, run, deps, true));
+	}
+
 	const middlewareClient = target.client as MiddlewareClient;
 	const registry = middlewareClient.middlewares;
 	if (!registry) return () => undefined;
 
+	const pluginOwned = pluginContributedMiddlewareNames(middlewareClient);
+
 	const restorations: Array<() => void> = [];
 	for (const [name, original] of Object.entries(registry)) {
 		if (typeof original !== 'function') continue;
+		// Replacing a plugin's function breaks Seyfert's identity check on reinstall.
+		if (pluginOwned.has(name)) continue;
+		// Setup may run again (restart, hot reload) before cleanup restored an entry.
+		if (otelWrappedMiddlewares.has(original)) continue;
 
-		const wrapped: MiddlewareHandler = function otelWrappedMiddleware(this: unknown, middle) {
-			const interactionContext = middle.context;
-			const key = asContextKey(interactionContext);
-			const phaseSpan = key ? openChildren.get(key) : undefined;
-			const kind = detectMiddlewareKind(interactionContext);
-			if (!phaseSpan || !shouldTrace(deps, kind, interactionContext)) {
-				return original.call(this, middle);
-			}
-
-			const phaseContext = otelTrace.setSpan(otelContext.active(), phaseSpan);
-			const next = middle.next;
-			const instrumentedMiddle =
-				typeof next === 'function'
-					? {
-							...middle,
-							next: (...args: unknown[]) => otelContext.with(phaseContext, () => next(...args)),
-						}
-					: middle;
-
-			return otelContext.with(phaseContext, () =>
-				getTracer().startActiveSpan(`middleware ${name}`, span => {
-					try {
-						return endSpanAfterResult(span, original.call(this, instrumentedMiddle));
-					} catch (error) {
-						markSpanError(span, error);
-						span.end();
-						throw error;
-					}
-				}),
-			);
+		const wrapped: MiddlewareHandler = function otelWrappedMiddleware(this: unknown, middle, ...rest) {
+			return traceMiddleware(name, middle, invocation => original.call(this, invocation, ...rest), deps);
 		};
 
+		otelWrappedMiddlewares.add(wrapped);
 		registry[name] = wrapped;
 		restorations.push(() => {
-			if (registry[name] === wrapped) registry[name] = original;
+			// Seyfert reassigns client.middlewares on every reinstall; unwrap the live one.
+			const live = middlewareClient.middlewares;
+			if (live && live[name] === wrapped) live[name] = original;
+			if (registry !== live && registry[name] === wrapped) registry[name] = original;
 		});
 	}
 
+	// Idempotent: the entries are dropped as they are restored.
 	return () => {
-		for (const restore of restorations.reverse()) restore();
+		for (const restore of restorations.splice(0).reverse()) restore();
 	};
 }
 
@@ -510,6 +633,7 @@ type CollectorRegistration = {
 	flow: InteractionFlowCarrier;
 	registeredAt: number;
 	timeoutMs?: number;
+	waitFor?: boolean;
 };
 
 function matcherLabel(matcher: unknown): string | undefined {
@@ -613,14 +737,6 @@ function collectorOutcome(registration: CollectorRegistration, reason: unknown, 
 	);
 }
 
-function collectorSpanName(kind: 'component' | 'modal', interaction: unknown): string {
-	const source = recordOf(interaction);
-	const nested = recordOf(source.interaction);
-	const customId = source.customId ?? nested.customId;
-	const family = typeof customId === 'string' ? customId.split(':', 1)[0] : undefined;
-	return family ? `${kind} collector ${family}` : `${kind} collector`;
-}
-
 /** Collector callbacks bypass Seyfert contextScopes, so route their dispatchers through the same interaction scope. */
 export function instrumentInteractionCollectors(target: InstrumentTarget, scope: InteractionContextScope): () => void {
 	const components = (target.client as CollectorClient | undefined)?.components;
@@ -628,6 +744,7 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 
 	const rowFlows = new WeakMap<CollectorRow, CollectorRegistration>();
 	const modalFlows = new Map<unknown, CollectorRegistration>();
+	const waitForComponents = new WeakSet<object>();
 	const callbackErrors = new WeakSet<object>();
 	const restorations: Array<() => void> = [];
 
@@ -651,7 +768,10 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 			const row = this.values?.get(messageId);
 			if (registration && row) rowFlows.set(row, registration);
 			if (registration && result !== null && typeof result === 'object') {
-				const collector = result as { run?: (...args: unknown[]) => unknown };
+				const collector = result as {
+					run?: (...args: unknown[]) => unknown;
+					waitFor?: (matcher: unknown, timeout?: unknown) => unknown;
+				};
 				const originalRun = collector.run;
 				if (typeof originalRun === 'function') {
 					collector.run = function otelCollectorRun(this: unknown, matcher: unknown, callback: unknown, ...runArgs) {
@@ -683,6 +803,38 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 						return originalRun.call(this, matcher, wrappedCallback, ...runArgs);
 					};
 				}
+				const originalWaitFor = collector.waitFor;
+				if (typeof originalWaitFor === 'function') {
+					collector.waitFor = function otelCollectorWaitFor(this: unknown, matcher: unknown, waitTimeout?: unknown) {
+						const activeFlow = currentInteractionFlow();
+						const waitTimeoutMs = typeof waitTimeout === 'number' && waitTimeout > 0 ? waitTimeout : timeoutMs;
+						const matcherText = matcherLabel(matcher);
+						const rowComponents = (row as { components?: unknown[] } | undefined)?.components;
+						const beforeLen = Array.isArray(rowComponents) ? rowComponents.length : 0;
+						const registeredAt = performance.now();
+						recordCollectorRegistration('component', matcher, waitTimeoutMs);
+						const promise = originalWaitFor.call(this, matcher, waitTimeout);
+						const added =
+							Array.isArray(rowComponents) && rowComponents.length > beforeLen
+								? rowComponents[rowComponents.length - 1]
+								: undefined;
+						if (!added || typeof added !== 'object' || !activeFlow?.control || !isPromiseLike(promise)) {
+							return promise;
+						}
+						waitForComponents.add(added);
+						activeFlow.control.suspend();
+						return Promise.resolve(promise).then(interaction => {
+							activeFlow.control?.resume({
+								kind: 'component',
+								interaction,
+								registeredAt,
+								timeoutMs: waitTimeoutMs,
+								matcher: matcherText,
+							});
+							return interaction;
+						});
+					};
+				}
 			}
 			return result;
 		};
@@ -698,6 +850,15 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 			const row = this.values?.get(messageId);
 			const registration = row ? rowFlows.get(row) : undefined;
 			if (!registration) return originalComponent.call(this, messageId, interaction);
+			const rowComponents = (row as { components?: Array<{ match?: (id: string) => boolean }> }).components;
+			const customId = recordOf(interaction).customId;
+			const matched =
+				typeof customId === 'string' && Array.isArray(rowComponents)
+					? rowComponents.find(entry => entry.match?.(customId))
+					: undefined;
+			if (matched && waitForComponents.has(matched)) {
+				return originalComponent.call(this, messageId, interaction);
+			}
 			return scope(
 				interaction,
 				() => {
@@ -747,6 +908,26 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 	if (modals) {
 		const originalSet = modals.set;
 		const wrappedSet = function otelModalSet(this: typeof modals, key: unknown, value: unknown) {
+			const activeFlow = currentInteractionFlow();
+			const pending = activeFlow?.control?.pendingModalWait;
+			if (activeFlow?.control && pending) {
+				activeFlow.control.pendingModalWait = undefined;
+				const registeredAt = performance.now();
+				pending.registeredAt = registeredAt;
+				pending.suspended = true;
+				recordCollectorRegistration('modal', undefined, pending.timeoutMs);
+				const capturedFlow = collectorFlow();
+				if (capturedFlow) {
+					modalFlows.set(key, {
+						flow: capturedFlow,
+						registeredAt,
+						timeoutMs: pending.timeoutMs,
+						waitFor: true,
+					});
+				}
+				activeFlow.control.suspend();
+				return originalSet.call(this, key, value);
+			}
 			const flow = collectorFlow();
 			if (flow) {
 				modalFlows.set(key, { flow, registeredAt: performance.now() });
@@ -774,7 +955,7 @@ export function instrumentInteractionCollectors(target: InstrumentTarget, scope:
 	if (typeof originalModal === 'function') {
 		const wrapped = function otelCollectedModal(this: CollectorRegistry, interaction: unknown) {
 			const registration = modalFlows.get(interactionUserId(interaction));
-			if (!registration) return originalModal.call(this, interaction);
+			if (!registration || registration.waitFor) return originalModal.call(this, interaction);
 			return scope(
 				interaction,
 				() => {
@@ -840,7 +1021,10 @@ function createInteractionInstrumentor(deps: InteractionInstrumentDeps): Interac
 				// Leave Middlewares (if open) and enter Run under the active root span.
 				const span = beginChild(context, 'Run');
 				if (!span) return original.call(this, context, ...rest);
-				const runContext = otelTrace.setSpan(otelContext.active(), span);
+				const flow = currentInteractionFlow();
+				const slot = flow?.control ? new FlowSpan(span) : undefined;
+				if (slot) flow?.control?.bindChildSlot(slot);
+				const runContext = otelTrace.setSpan(otelContext.active(), slot ?? span);
 				return otelContext.with(runContext, () => original.call(this, context, ...rest));
 			};
 			wrapped.add(instance);

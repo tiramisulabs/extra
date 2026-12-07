@@ -526,7 +526,7 @@ test('a collector continuation exposes its modal with the opening interaction id
 		const modalCallback = bot
 			.restCalls()
 			.slice(before)
-			.find(action => action.body?.type === 9);
+			.find(action => (action.body as { type?: number } | undefined)?.type === 9);
 		const callbackId = modalCallback?.route.match(/^\/interactions\/([^/]+)\//)?.[1];
 		expect(callbackId).toBeTruthy();
 		const [pending] = bot.pendingInteractions().modals;
@@ -542,7 +542,7 @@ test('a collector continuation exposes its modal with the opening interaction id
 			customId: 'tos-details',
 			source: { messageId: tos?.id, customId: 'agree-tos' },
 		});
-		expect(pending.payload).toEqual(modalCallback?.body?.data);
+		expect(pending.payload).toEqual((modalCallback?.body as { data?: unknown } | undefined)?.data);
 		await bot.submitModal('tos-details', { name: 'Alice' }, { guildId: guild.id, channel, user: actor.user });
 		expect(bot.pendingInteractions().modals).toEqual([]);
 		const owner = bot.conversation({ userId: actor.user.id, channelId: channel.id });
@@ -623,7 +623,7 @@ test('a button modal remains available after its handler returns', async () => {
 		expect(panel).toBeDefined();
 		await bot.clickButton('open-details', { guildId: guild.id, channel, user: actor.user, source: panel?.id });
 		await new Promise(resolve => setTimeout(resolve, 50));
-		const modalCallback = bot.restCalls().findLast(action => action.body?.type === 9);
+		const modalCallback = bot.restCalls().findLast(action => (action.body as { type?: number } | undefined)?.type === 9);
 		expect(events).toContainEqual(
 			expect.objectContaining({ type: 'dispatch', phase: 'end', dispatchId: modalCallback?.dispatchId }),
 		);
