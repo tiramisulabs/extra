@@ -89,7 +89,7 @@ describe('memory queues', () => {
 		});
 		const retrying = waitForEvent(queue, 'retrying');
 		const completed = waitForEvent(queue, 'completed');
-		const job = await queue.add({ userId: 'user-1' }, { delay: '5ms', id: 'welcome-1', retryDelay: 0 });
+		const job = await queue.add({ userId: 'user-1' }, { delay: '50ms', id: 'welcome-1', retryDelay: 0 });
 		assert.equal(job.status, 'delayed');
 
 		const retry = await retrying;

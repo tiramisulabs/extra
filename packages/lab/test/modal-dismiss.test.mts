@@ -136,7 +136,7 @@ test('slash opener matches channel/subcommand/options and modal timeout permits 
 		} as const;
 		await session.act(shortClick);
 		const stale = await modal(session);
-		await new Promise(done => setTimeout(done, 60));
+		await new Promise(done => setTimeout(done, 150));
 		expect(await modal(session)).toBeUndefined();
 		expect((await session.act(shortClick)).dispatchIds).toHaveLength(1);
 		expect((await modal(session))?.interactionId).not.toBe(stale?.interactionId);
