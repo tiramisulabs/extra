@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { apiUser } from '@slipher/testing';
 import { MessageFlags } from 'seyfert';
 import { describe, expect, test, vi } from 'vitest';
 import { type Checkpoint, defineProject, defineScenario, type Preset, type SessionEvent } from '../src';
@@ -96,6 +97,56 @@ describe('lab runtime', () => {
 			await session.dispose();
 		}
 	});
+	test('a member keeps the user id it is given instead of deriving one from its name', async () => {
+		const pinned = '1300000000000000001';
+		const seeded = defineProject({
+			name: 'pinned-member',
+			scenarios: [
+				defineScenario({
+					id: 'pinned',
+					version: 1,
+					title: 'Pinned',
+					world(w) {
+						const guild = w.guild('guild');
+						w.channel('channel', guild);
+						w.role('mod', guild);
+						w.member('staff', guild, { user: apiUser({ id: pinned }) });
+						w.member('visitor', guild);
+					},
+					actors: refs => ({
+						staff: { userId: refs.staff, guildId: refs.guild, channelId: refs.channel },
+					}),
+				}),
+			],
+			bot: () => ({}),
+		});
+		const session = createSession(seeded, { scenario: { id: 'pinned', version: 1 } });
+		await session.start();
+		try {
+			const description = await session.describe();
+			expect(description.refs.staff).toBe(pinned);
+			expect(description.refs.visitor).not.toBe(pinned);
+			expect(description.guilds[0].members.map(member => member.id)).toContain(pinned);
+			expect(description.actors.find(actor => actor.key === 'staff')?.userId).toBe(pinned);
+			await session.act({ kind: 'admin', op: 'addRole', guild: 'guild', member: 'staff', role: 'mod' });
+			expect(
+				(await session.describe()).actors.find(actor => actor.key === 'staff')?.roles[description.refs.guild],
+			).toContain(description.refs.mod);
+		} finally {
+			await session.dispose();
+		}
+		const replayed = createSession(seeded, {
+			scenario: { id: 'pinned', version: 1 },
+			refs: { staff: '1300000000000000002' },
+		});
+		await replayed.start();
+		try {
+			expect((await replayed.describe()).refs.staff).toBe('1300000000000000002');
+		} finally {
+			await replayed.dispose();
+		}
+	});
+
 	test('concurrent start rejects and dispose during start waits for cleanup', async () => {
 		let releaseSetup: (() => void) | undefined;
 		let disposals = 0;

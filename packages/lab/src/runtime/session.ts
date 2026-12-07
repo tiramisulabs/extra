@@ -251,7 +251,7 @@ async function bootRun<R>(
 	const refs: Record<string, string> = Object.create(null);
 	const builder = mockWorld();
 	const ref = createRef(project, preset, refs);
-	const world = scenarioWorld(builder, ref, refs);
+	const world = scenarioWorld(builder, ref, refs, preset.refs);
 	for (const layer of layers) layer.world?.(world, { params, ref });
 	for (const name of Object.keys(preset.refs ?? {}))
 		if (!refs[name]) throw new Error(`Preset overrides unknown ref "${name}"`);
@@ -341,7 +341,12 @@ function createRef<R>(project: Project<R>, preset: Preset, refs: Record<string, 
 	};
 }
 
-function scenarioWorld(builder: WorldBuilder, ref: Ref, refs: Record<string, string>): ScenarioWorld {
+function scenarioWorld(
+	builder: WorldBuilder,
+	ref: Ref,
+	refs: Record<string, string>,
+	presetRefs: Record<string, string> | undefined,
+): ScenarioWorld {
 	// The bot does not exist yet, so refs resolve against the names declared so far.
 	const declared = (name: string): string => {
 		if (refs[name] || Object.values(refs).includes(name)) return refs[name] ?? name;
@@ -357,7 +362,9 @@ function scenarioWorld(builder: WorldBuilder, ref: Ref, refs: Record<string, str
 		channel: (name, guild, options) =>
 			builder.registerChannel(declared(guild), { ...options, id: ref(name, options?.id) }).id,
 		member: (name, guild, options) => {
-			const id = ref(name);
+			// apiUser() mints a fresh id when none is given, so a preset (a replay) outranks the user's id instead of
+			// conflicting with the previous run's generated one.
+			const id = ref(name, presetRefs?.[name] ? undefined : options?.user?.id);
 			return builder.registerMember(declared(guild), { ...options, user: { ...apiUser({ id }), ...options?.user, id } })
 				.user.id;
 		},

@@ -238,6 +238,7 @@ export {
 	matchRoute,
 	type PendingAction,
 	type RecordedAction,
+	type RequireRestCall,
 	type RestCall,
 	type RestCalls,
 	type RouteMatcher,

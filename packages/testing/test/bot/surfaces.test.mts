@@ -129,6 +129,15 @@ describe('additional command surfaces', () => {
 		}
 	}
 
+	@Declare({ name: 'route-two-writes', description: 'Writes two side messages' })
+	class RouteTwoWritesCommand extends Command {
+		async run(ctx: CommandContext) {
+			await ctx.client.messages.write('first-channel', { content: 'first' });
+			await ctx.client.messages.write('second-channel', { content: 'second' });
+			await ctx.write({ content: 'done' });
+		}
+	}
+
 	const numericOptions = {
 		count: createIntegerOption({ description: 'Whole count', required: true, min_value: 1, max_value: 10 }),
 		ratio: createNumberOption({ description: 'Decimal ratio', required: true }),
@@ -362,6 +371,49 @@ describe('additional command surfaces', () => {
 			body: { content: 'side' },
 			params: { channelId: 'route-channel' },
 		});
+		await bot.close();
+	});
+
+	test('requireRestCall returns the first matching call with typed params and body', async () => {
+		const bot = await createMockBot({ commands: [RouteTwoWritesCommand] });
+		await bot.slash({ name: 'route-two-writes' });
+
+		const call = bot.requireRestCall(Routes.createMessage);
+		expect(call.params.channelId).toBe('first-channel');
+		expect(call.body?.content).toBe('first');
+		expect(call).toEqual(bot.restCalls(Routes.createMessage)[0]);
+		await bot.close();
+	});
+
+	test('requireRestCall names the matcher and the calls seen, without interaction tokens, when nothing matches', async () => {
+		const bot = await createMockBot({ commands: [RouteTwoWritesCommand] });
+		expect(() => bot.requireRestCall(Routes.fetchGuild)).toThrow(
+			'No REST call matched GET /guilds/:guildId. Calls seen: (none)',
+		);
+
+		await bot.slash({ name: 'route-two-writes' });
+		let message = '';
+		try {
+			bot.requireRestCall(Routes.fetchGuild);
+		} catch (error) {
+			message = (error as Error).message;
+		}
+		expect(message).toContain('No REST call matched GET /guilds/:guildId. Calls seen: ');
+		expect(message).toContain('POST /channels/first-channel/messages, POST /channels/second-channel/messages');
+		expect(message).toMatch(/\/interactions\/[^/]+\/:token\/callback/);
+		await bot.close();
+	});
+
+	test("actor.requireRestCall reads only that actor's calls", async () => {
+		const bot = await createMockBot({ commands: [RouteTwoWritesCommand] });
+		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
+		const bob = bot.actor({ user: apiUser({ id: 'bob' }) });
+		await alice.slash({ name: 'route-two-writes' });
+
+		expect(alice.requireRestCall(Routes.createMessage).body?.content).toBe('first');
+		expect(() => bob.requireRestCall(Routes.createMessage)).toThrow(
+			'No REST call matched POST /channels/:channelId/messages',
+		);
 		await bot.close();
 	});
 

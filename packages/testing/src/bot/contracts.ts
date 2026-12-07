@@ -30,7 +30,7 @@ import type {
 } from './interactions';
 import type { ApiChannel, ApiMember, ApiMessage, ApiUser, MemberInput } from './payloads';
 import type { PermissionInput } from './permissions';
-import type { RecordedAction, RestCalls } from './rest';
+import type { RecordedAction, RequireRestCall, RestCalls } from './rest';
 import { Routes } from './routes';
 import {
 	type EmbedView,
@@ -405,6 +405,8 @@ export interface ActorOptions {
 export interface Actor {
 	/** Complete causal REST history for this actor across all of its stateful steps. */
 	readonly restCalls: RestCalls;
+	/** The first of this actor's REST calls that the route descriptor matches; throws, listing the calls seen, when none does. */
+	readonly requireRestCall: RequireRestCall;
 	slash<C extends SlashCommandClass>(command: C, options?: SlashClassOptions<C>): Promise<DispatchResult>;
 	slash(options: ChatInputInteractionOptions): Promise<DispatchResult>;
 	autocomplete(options: AutocompleteInteractionOptions): Dispatch<AutocompleteResult>;
