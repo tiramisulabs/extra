@@ -43,7 +43,7 @@ export const project = defineProject({
 });
 ```
 
-- **Refs.** Every entity has a name (`'guild'`, `'alice'`) that maps to a stable snowflake derived from the project, shared setup and name. Its ID stays the same across preview extensions. Projects without `setup` retain their scenario-derived IDs. Actions, locators and expectations accept a ref or a raw ID. Presets can override IDs with `refs: { name: id }`.
+- **Refs.** Every entity has a name (`'guild'`, `'alice'`) that maps to a stable snowflake derived from the project, shared setup and name. Its ID stays the same across preview extensions. Projects without `setup` retain their scenario-derived IDs. Actions, locators and expectations accept a ref or a raw ID. Presets can override IDs with `refs: { name: id }`; in the world, `guild`, `role`, `channel`, `member` and `message` take `id` to pin one (for a member, pin with `id`, not `user.id`).
 - **Params and services.** Shared `params` (boolean, string, number, enum) are inherited by each scenario. A scenario definition wins when it declares the same parameter; explicit preset values win over either default. Project `services` provides named variants chosen per preset.
 - **Resources.** `resources.setup/dispose` owns external fixtures such as an isolated database. The same resource instance reaches `bot`, service variants, `requires`, `seed` and `inspect`. Pass it into the bot’s actual application services; declaring a resource does not connect an existing bot automatically. Each start/reset acquires a new fixture and disposes it after the bot closes, including partial startup failures.
 - **Bot identity.** `w.bot()` configures the bot user once; `w.builder` exposes the underlying testing world for anything else.

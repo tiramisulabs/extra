@@ -1,3 +1,4 @@
+import type * as API from 'seyfert';
 import {
 	Command,
 	type CommandContext,
@@ -12,6 +13,7 @@ import {
 	SubCommand,
 } from 'seyfert';
 import {
+	type Actor,
 	type ButtonView,
 	type CapturedErrorView,
 	type ContainerView,
@@ -178,6 +180,14 @@ expectType<boolean | undefined>(consumerCall?.response?.ok);
 expectType<RecordedAction | undefined>(consumerCall);
 const [botConsumerCall] = bot.restCalls(consumerRoute);
 expectType<RestCall<{ orgId: string }, { userId: string }, { ok: boolean }> | undefined>(botConsumerCall);
+const requiredCall = bot.requireRestCall(Routes.createMessage);
+expectType<RestCall<{ channelId: string }, API.RESTPostAPIChannelMessageJSONBody, API.APIMessage>>(requiredCall);
+expectType<string>(requiredCall.params.channelId);
+expectType<RestCall<{ orgId: string }, { userId: string }, { ok: boolean }>>(bot.requireRestCall(consumerRoute));
+declare const typedActor: Actor;
+expectType<RestCall<{ channelId: string }, API.RESTPostAPIChannelMessageJSONBody, API.APIMessage>>(
+	typedActor.requireRestCall(Routes.createMessage),
+);
 const [messageCall] = bot.restCalls(Routes.createMessage);
 expectType<string | undefined>(messageCall?.params.channelId);
 expectType<string | undefined>(messageCall?.body?.content);

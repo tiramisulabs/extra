@@ -357,9 +357,12 @@ function scenarioWorld(builder: WorldBuilder, ref: Ref, refs: Record<string, str
 		channel: (name, guild, options) =>
 			builder.registerChannel(declared(guild), { ...options, id: ref(name, options?.id) }).id,
 		member: (name, guild, options) => {
-			const id = ref(name);
-			return builder.registerMember(declared(guild), { ...options, user: { ...apiUser({ id }), ...options?.user, id } })
-				.user.id;
+			const { id: override, ...memberOptions } = options ?? {};
+			const id = ref(name, override);
+			return builder.registerMember(declared(guild), {
+				...memberOptions,
+				user: { ...apiUser({ id }), ...memberOptions.user, id },
+			}).user.id;
 		},
 		message: (name, channel, options) =>
 			builder.registerMessage(declared(channel), { ...options, id: ref(name, options?.id) }).id,

@@ -41,7 +41,15 @@ export interface ScenarioWorld {
 	guild(name: string, options?: Parameters<WorldBuilder['registerGuild']>[0]): string;
 	role(name: string, guild: string, options?: Parameters<WorldBuilder['registerRole']>[1]): string;
 	channel(name: string, guild: string, options?: Parameters<WorldBuilder['registerChannel']>[1]): string;
-	member(name: string, guild: string, options?: Parameters<WorldBuilder['registerMember']>[1]): string;
+	/**
+	 * Pin a member's Discord id with `id`, not `user.id`: `user.id` is always replaced by the member's ref, so an
+	 * `apiUser()` id (generated when omitted) never leaks into the world.
+	 */
+	member(
+		name: string,
+		guild: string,
+		options?: Parameters<WorldBuilder['registerMember']>[1] & { id?: string },
+	): string;
 	message(name: string, channel: string, options?: Parameters<WorldBuilder['registerMessage']>[1]): string;
 }
 export interface Scenario<R = unknown> {

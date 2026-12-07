@@ -70,6 +70,15 @@ describe('command surfaces, option resolution, and actor session modes', () => {
 		}
 	}
 
+	@Declare({ name: 'route-two-writes', description: 'Writes two side messages' })
+	class RouteTwoWritesCommand extends Command {
+		async run(ctx: CommandContext) {
+			await ctx.client.messages.write('first-channel', { content: 'first' });
+			await ctx.client.messages.write('second-channel', { content: 'second' });
+			await ctx.write({ content: 'done' });
+		}
+	}
+
 	const numericPayloads: unknown[] = [];
 	@Declare({ name: 'numeric-check', description: 'Checks numeric option encoding' })
 	@Options(numericOptions)
@@ -305,6 +314,41 @@ describe('command surfaces, option resolution, and actor session modes', () => {
 			expect(world.build().members.some(e => e.member.user.id === 'clone-target')).toBe(true);
 			expect(actor.user.id).toBe('clone-actor');
 			expect(channel.id).toBeTruthy();
+		} finally {
+			await bot.close();
+		}
+	});
+
+	test('requireRestCall returns typed first match, formats misses without tokens, and scopes by actor', async () => {
+		const bot = await createMockBot({ commands: [RouteTwoWritesCommand] });
+		try {
+			expect(() => bot.requireRestCall(Routes.fetchGuild)).toThrow(
+				'No REST call matched GET /guilds/:guildId. Calls seen: (none)',
+			);
+
+			const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
+			const bob = bot.actor({ user: apiUser({ id: 'bob' }) });
+			await alice.slash({ name: 'route-two-writes' });
+
+			const call = bot.requireRestCall(Routes.createMessage);
+			expect(call.params.channelId).toBe('first-channel');
+			expect(call.body?.content).toBe('first');
+			expect(call).toEqual(bot.restCalls(Routes.createMessage)[0]);
+
+			let message = '';
+			try {
+				bot.requireRestCall(Routes.fetchGuild);
+			} catch (error) {
+				message = (error as Error).message;
+			}
+			expect(message).toContain('No REST call matched GET /guilds/:guildId. Calls seen: ');
+			expect(message).toContain('POST /channels/first-channel/messages, POST /channels/second-channel/messages');
+			expect(message).toMatch(/\/interactions\/[^/]+\/:token\/callback/);
+
+			expect(alice.requireRestCall(Routes.createMessage).body?.content).toBe('first');
+			expect(() => bob.requireRestCall(Routes.createMessage)).toThrow(
+				'No REST call matched POST /channels/:channelId/messages',
+			);
 		} finally {
 			await bot.close();
 		}
