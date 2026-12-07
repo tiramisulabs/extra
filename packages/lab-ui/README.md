@@ -34,7 +34,8 @@ The visual reference is native Discord Onyx, stable build 634304, with default d
 The palette comes from the signed-in client’s computed colors: black conversation/sidebar/rail surfaces,
 subtle grey hover states, and a near-black composer. The channel header spans the conversation and member list.
 Channel and member glyphs use the same reference.
-Fonts are bundled locally.
+Text uses the bundled Noto Sans (SIL OFL 1.1), Discord's own fallback; gg sans is proprietary and not shipped,
+so text metrics differ slightly from the client.
 Rendering is an approximation for development. It does not claim pixel parity with Discord; components the lab does
 not represent are shown as an explicit notice instead of being hidden.
 
