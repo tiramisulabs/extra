@@ -248,6 +248,26 @@ export interface RestCalls {
 	): readonly RestCall<RouteParams<TRoute>, TBody, TResponse>[];
 }
 
+/** Read exactly one REST call: the first one a route descriptor matches, or a failure naming what was seen instead. */
+export interface RequireRestCall {
+	<TRoute extends string, TBody, TResponse>(
+		matcher: RouteMatcher<TRoute, TBody, TResponse>,
+	): RestCall<RouteParams<TRoute>, TBody, TResponse>;
+}
+
+/** @internal Backs `requireRestCall` on the bot and on actors over whichever call history they read. */
+export function firstRestCall<TRoute extends string, TBody, TResponse>(
+	read: RestCalls,
+	matcher: RouteMatcher<TRoute, TBody, TResponse>,
+): RestCall<RouteParams<TRoute>, TBody, TResponse> {
+	const [call] = read(matcher);
+	if (call) return call;
+	const seen = read()
+		.map(entry => `${entry.method} ${redactRouteTokens(entry.route)}`)
+		.join(', ');
+	throw new Error(`No REST call matched ${matcher.method} ${matcher.route}. Calls seen: ${seen || '(none)'}`);
+}
+
 export type ActionPredicate = (action: RecordedAction) => boolean;
 
 interface Interceptor {

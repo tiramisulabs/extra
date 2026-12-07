@@ -43,7 +43,15 @@ import { isEphemeral } from './message-flags';
 import type { PendingCollector, PendingInteractionChange, PendingModal } from './observation';
 import { type ApiMember, type ApiMessage, type ApiUser, apiMessage, apiUser, memberOptionsFrom } from './payloads';
 import { computeChannelPermissions } from './permissions';
-import { MockApiHandler, type RecordedAction, type RestCall, type RouteMatcher, type RouteParams } from './rest';
+import {
+	firstRestCall,
+	MockApiHandler,
+	type RecordedAction,
+	type RestCall,
+	type RestCalls,
+	type RouteMatcher,
+	type RouteParams,
+} from './rest';
 import {
 	arrayValue,
 	asRecord,
@@ -244,6 +252,12 @@ export abstract class MockBotSurface {
 	): readonly RestCall<RouteParams<TRoute>, TBody, TResponse>[];
 	restCalls(matcher?: RouteMatcher): readonly RestCall<Record<string, string | undefined>, unknown, unknown>[] {
 		return matcher ? this.snapshotRestCalls(this.rest.actions, matcher) : this.snapshotRestCalls(this.rest.actions);
+	}
+
+	requireRestCall<TRoute extends string, TBody, TResponse>(
+		matcher: RouteMatcher<TRoute, TBody, TResponse>,
+	): RestCall<RouteParams<TRoute>, TBody, TResponse> {
+		return firstRestCall(this.restCalls.bind(this) as RestCalls, matcher);
 	}
 
 	protected snapshotRestCalls(actions: readonly RecordedAction[]): readonly RestCall[];

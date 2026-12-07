@@ -77,7 +77,14 @@ import {
 	apiUser,
 	memberOptionsFrom,
 } from './payloads';
-import { isOutgoingMessagePost, MockApiError, type RecordedAction, type RestCalls, type RouteMatcher } from './rest';
+import {
+	firstRestCall,
+	isOutgoingMessagePost,
+	MockApiError,
+	type RecordedAction,
+	type RestCalls,
+	type RouteMatcher,
+} from './rest';
 import { FOLLOWUP_ROUTE, Routes, WEBHOOK_MESSAGE_ROUTE } from './routes';
 import { resolveModalSelects, resolveSelectResolved } from './select-resolved';
 import {
@@ -1223,6 +1230,7 @@ export class MockBot extends MockBotDispatchCore {
 
 		const actor: Actor = {
 			restCalls,
+			requireRestCall: matcher => firstRestCall(restCalls, matcher),
 			slash: (
 				commandOrOptions: SlashCommandClass | ChatInputInteractionOptions,
 				classOptions?: SlashClassOptions<SlashCommandClass>,
