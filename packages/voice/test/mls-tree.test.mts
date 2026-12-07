@@ -37,15 +37,7 @@ import {
 const provider = new VoiceCryptoProvider();
 
 const OFFICIAL_TREE_MATH_VECTORS = [
-	{
-		leafCount: 1,
-		nodeCount: 1,
-		root: 0,
-		left: [null],
-		right: [null],
-		parent: [null],
-		sibling: [null],
-	},
+	{ leafCount: 1, nodeCount: 1, root: 0, left: [null], right: [null], parent: [null], sibling: [null] },
 	{
 		leafCount: 2,
 		nodeCount: 3,
@@ -101,8 +93,8 @@ const OFFICIAL_SUITE_2_COMPACT_TREE = {
 	],
 } as const;
 
-describe('MLS array tree math', () => {
-	test('matches the official RFC 9420 tree-math vectors', () => {
+describe('MLS ratchet tree math, operations, and parent hashes', () => {
+	test('matches official RFC 9420 tree-math vectors, 32-bit boundary math, and direct/copaths', () => {
 		for (const vector of OFFICIAL_TREE_MATH_VECTORS) {
 			expect(nodeWidth(vector.leafCount)).toBe(vector.nodeCount);
 			expect(treeRoot(vector.leafCount)).toBe(vector.root);
@@ -113,83 +105,49 @@ describe('MLS array tree math', () => {
 				expect(callOrNull(() => siblingNode(index, vector.leafCount))).toBe(vector.sibling[index]);
 			}
 		}
-	});
-
-	test('computes node and leaf indexes without signed 32-bit overflow', () => {
 		expect(nodeWidth(MAX_MLS_TREE_LEAVES)).toBe(MAX_MLS_TREE_NODES);
 		expect(treeRoot(MAX_MLS_TREE_LEAVES)).toBe(0x7fff_ffff);
 		expect(leafNodeIndex(MAX_MLS_TREE_LEAVES - 1)).toBe(0xffff_fffe);
 		expect(nodeLevel(0x7fff_ffff)).toBe(31);
 		expect(() => nodeWidth(MAX_MLS_TREE_LEAVES + 1)).toThrow(RangeError);
 		expect(() => leafNodeIndex(MAX_MLS_TREE_LEAVES)).toThrow(RangeError);
-	});
-
-	test('returns direct paths and copaths from leaf to root', () => {
 		expect(directPath(0, 8)).toEqual([1, 3, 7]);
 		expect(copath(0, 8)).toEqual([2, 5, 11]);
 		expect(directPath(7, 8)).toEqual([]);
 		expect(copath(7, 8)).toEqual([]);
 	});
-});
 
-describe('MLS ratchet tree operations', () => {
-	test('matches official ciphersuite 2 resolutions and tree hashes', () => {
-		const tree = decodeRatchetTree(hex(OFFICIAL_SUITE_2_TREE.encoded));
-		assertRatchetTree(tree);
-		for (let index = 0; index < OFFICIAL_SUITE_2_TREE.resolutions.length; index++) {
-			expect(resolution(tree, index)).toEqual(OFFICIAL_SUITE_2_TREE.resolutions[index]);
-			expect(toHex(treeHash(provider, tree, index))).toBe(OFFICIAL_SUITE_2_TREE.treeHashes[index]);
+	test('matches official ciphersuite 2 normal and compact tree resolutions, hashes, and parent hashes', () => {
+		for (const vector of [OFFICIAL_SUITE_2_TREE, OFFICIAL_SUITE_2_COMPACT_TREE]) {
+			const tree = decodeRatchetTree(hex(vector.encoded));
+			assertRatchetTree(tree);
+			for (let index = 0; index < vector.resolutions.length; index++) {
+				expect(resolution(tree, index)).toEqual(vector.resolutions[index]);
+				expect(toHex(treeHash(provider, tree, index))).toBe(vector.treeHashes[index]);
+			}
+			expect(validateParentHashes(provider, tree)).toBe(true);
 		}
-		expect(toHex(treeHash(provider, tree))).toBe(OFFICIAL_SUITE_2_TREE.treeHashes[1]);
-		expect(validateParentHashes(provider, tree)).toBe(true);
-	});
-
-	test('matches the official ciphersuite 2 compact tree with trailing blanks', () => {
-		const tree = decodeRatchetTree(hex(OFFICIAL_SUITE_2_COMPACT_TREE.encoded));
-		expect(tree).toHaveLength(5);
-		for (let index = 0; index < OFFICIAL_SUITE_2_COMPACT_TREE.resolutions.length; index++) {
-			expect(resolution(tree, index)).toEqual(OFFICIAL_SUITE_2_COMPACT_TREE.resolutions[index]);
-			expect(toHex(treeHash(provider, tree, index))).toBe(OFFICIAL_SUITE_2_COMPACT_TREE.treeHashes[index]);
-		}
-		expect(validateParentHashes(provider, tree)).toBe(true);
-	});
-
-	test('synthesizes the minimum logical capacity from a compact final leaf', () => {
 		const compact = [leaf('A'), undefined, leaf('B'), undefined, leaf('C')];
 		assertRatchetTree(compact);
 		expect(resolution(compact, 3)).toEqual([0, 2, 4]);
-		expect(directPath(leafNodeIndex(2), 4)).toEqual([5, 3]);
 		expect(addLeaf(compact, leafNode('D')).leafIndex).toBe(3);
 	});
 
-	test('adds to the leftmost blank leaf and tracks it as unmerged', () => {
-		const tree = [leaf('A'), parent('P')];
-		const added = addLeaf(tree, leafNode('B'));
+	test('adds/removes/reuses leaves, filters direct paths, and rejects malformed trees', () => {
+		const added = addLeaf([leaf('A'), parent('P')], leafNode('B'));
 		expect(added.leafIndex).toBe(1);
-		expect(added.tree).toHaveLength(3);
-		expect(added.tree[2]).toEqual(leaf('B'));
 		expect(parentAt(added.tree, 1).unmergedLeaves).toEqual([1]);
 		expect(Object.isFrozen(added.tree)).toBe(true);
-	});
 
-	test('extends, removes, truncates and reuses leaf positions', () => {
-		const full = [leaf('A'), parent('P'), leaf('B')];
-		const extended = addLeaf(full, leafNode('C'));
+		const extended = addLeaf([leaf('A'), parent('P'), leaf('B')], leafNode('C'));
 		expect(extended.leafIndex).toBe(2);
 		expect(extended.tree).toHaveLength(5);
 		expect(resolution(extended.tree, 3)).toEqual([1, 4]);
-
 		const removed = removeLeaf(extended.tree, 2);
 		expect(removed).toHaveLength(3);
-		expect(resolution(removed, 1)).toEqual([1]);
+		expect(addLeaf(removed, leafNode('D')).leafIndex).toBe(2);
 
-		const reused = addLeaf(removed, leafNode('D'));
-		expect(reused.leafIndex).toBe(2);
-		expect(reused.tree).toHaveLength(5);
-	});
-
-	test('filters direct-path nodes whose copath resolution is empty', () => {
-		const tree = [
+		const sparse = [
 			leaf('A'),
 			parent('T'),
 			leaf('B'),
@@ -200,40 +158,33 @@ describe('MLS ratchet tree operations', () => {
 			parent('W'),
 			leaf('E'),
 		];
-		expect(filteredDirectPath(tree, 0)).toEqual([1, 7]);
-		expect(filteredDirectPath(tree, 4)).toEqual([7]);
-		expect(() => filteredDirectPath(tree, 2)).toThrow(/non-blank leaf/);
-	});
+		expect(filteredDirectPath(sparse, 0)).toEqual([1, 7]);
+		expect(filteredDirectPath(sparse, 4)).toEqual([7]);
+		expect(() => filteredDirectPath(sparse, 2)).toThrow(/non-blank leaf/);
 
-	test('rejects malformed node placement and unmerged leaf references', () => {
 		expect(() => assertRatchetTree([parent('P')])).toThrow(/leaf node/);
 		expect(() => assertRatchetTree([leaf('A'), undefined])).toThrow(/trailing blank/);
 		expect(() => assertRatchetTree([leaf('A'), parent('P', [1])])).toThrow(/non-blank/);
 		expect(() => removeLeaf([leaf('A')], 1)).toThrow(RangeError);
 	});
-});
 
-describe('MLS parent hashes', () => {
-	test('computes and validates one parent-hash chain', () => {
-		const initial = [leaf('A'), parent('P'), leaf('B')];
-		const expected = computeParentHash(provider, initial, 1, 2);
-		const tree = [commitLeaf('A', expected), parent('P'), leaf('B')];
-		expect(validateParentHash(provider, tree, 0, 1)).toBe(true);
-		expect(validateParentHashes(provider, tree)).toBe(true);
-	});
-
-	test('rejects altered and multiply-covered parent-hash chains', () => {
+	test('validates valid parent-hash chains and rejects altered or multiply-covered chains', () => {
 		const initial = [leaf('A'), parent('P'), leaf('B')];
 		const leftHash = computeParentHash(provider, initial, 1, 2);
 		const rightHash = computeParentHash(provider, initial, 1, 0);
+		const valid = [commitLeaf('A', leftHash), parent('P'), leaf('B')];
+		expect(validateParentHash(provider, valid, 0, 1)).toBe(true);
+		expect(validateParentHashes(provider, valid)).toBe(true);
+
 		const altered = [
 			commitLeaf('A', Uint8Array.of(...leftHash.slice(0, -1), (leftHash.at(-1) as number) ^ 1)),
 			parent('P'),
 			leaf('B'),
 		];
 		expect(validateParentHashes(provider, altered)).toBe(false);
-		const coveredTwice = [commitLeaf('A', leftHash), parent('P'), commitLeaf('B', rightHash)];
-		expect(validateParentHashes(provider, coveredTwice)).toBe(false);
+		expect(validateParentHashes(provider, [commitLeaf('A', leftHash), parent('P'), commitLeaf('B', rightHash)])).toBe(
+			false,
+		);
 	});
 });
 

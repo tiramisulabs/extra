@@ -13,39 +13,31 @@ function createClient(adapter: Adapter): Client {
 }
 
 describe('cacheIntegrity', () => {
-	it('wraps the configured adapter during setup and restores it during teardown', async () => {
+	it('wraps configured adapter on setup, restores on teardown, and respects later replacements', async () => {
 		const original = new MemoryAdapter();
 		const client = createClient(original);
 		const bot = await createMockBot({ client });
-
 		expect(client.cache.adapter).toBeInstanceOf(CacheIntegrityAdapter);
 		expect((client.cache.adapter as CacheIntegrityAdapter).inner).toBe(original);
 		expect((client.cache.adapter as CacheIntegrityAdapter).maxAge).toBe(options.maxAge);
-
 		await bot.close();
 		expect(client.cache.adapter).toBe(original);
-	});
 
-	it('does not overwrite an adapter installed after its own wrapper', async () => {
-		const client = createClient(new MemoryAdapter());
-		const bot = await createMockBot({ client });
-
+		const replacedClient = createClient(new MemoryAdapter());
+		const replacedBot = await createMockBot({ client: replacedClient });
 		const replacement = new MemoryAdapter();
-		client.cache.adapter = replacement;
-		await bot.close();
-
-		expect(client.cache.adapter).toBe(replacement);
+		replacedClient.cache.adapter = replacement;
+		await replacedBot.close();
+		expect(replacedClient.cache.adapter).toBe(replacement);
 	});
 
-	it('rejects WorkerAdapter during mock client startup', async () => {
+	it('rejects WorkerAdapter on startup and invalid maxAge values', async () => {
+		for (const maxAge of [0, -1, Number.POSITIVE_INFINITY, Number.NaN]) {
+			expect(() => cacheIntegrity({ maxAge })).toThrow('maxAge must be a positive finite number');
+		}
 		const original = new WorkerAdapter({} as never);
 		const client = createClient(original);
-
 		await expect(createMockBot({ client })).rejects.toThrow('cannot wrap WorkerAdapter');
 		expect(client.cache.adapter).toBe(original);
-	});
-
-	it.each([0, -1, Number.POSITIVE_INFINITY, Number.NaN])('rejects invalid maxAge %s', maxAge => {
-		expect(() => cacheIntegrity({ maxAge })).toThrow('maxAge must be a positive finite number');
 	});
 });

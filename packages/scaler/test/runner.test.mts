@@ -10,11 +10,8 @@ afterEach(() => {
 });
 
 describe('ProcessWorkerRunner', () => {
-	it('defaults to a one-second post-shard-close grace', () => {
+	it('forks with only Seyfert classic worker environment, defaults grace to 1s, and stops cleanly', async () => {
 		expect(new ProcessWorkerRunner()).toHaveProperty('terminationGraceMs', 1_000);
-	});
-
-	it('forks with only Seyfert classic worker environment and stops after shard closure', async () => {
 		process.env.SCALER_TOKEN = 'must-not-reach-worker';
 		const messages: unknown[] = [];
 		const exits: [number | null, NodeJS.Signals | null][] = [];
@@ -60,7 +57,7 @@ describe('ProcessWorkerRunner', () => {
 				onExit: (code, signal) => exits.push([code, signal]),
 			},
 		);
-		await vi.waitFor(() => expect(messages).toHaveLength(1));
+		await vi.waitFor(() => expect(messages).toHaveLength(1), { interval: 5 });
 		expect(messages[0]).toEqual({
 			type: 'ENV',
 			workerId: 0,

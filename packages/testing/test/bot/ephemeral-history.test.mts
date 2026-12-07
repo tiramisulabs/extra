@@ -29,82 +29,89 @@ function contents(bot: MockBot, userId: string, channelId: string): (string | un
 
 type Seen = [content: string, visibility: 'public' | 'ephemeral'][];
 
-test.each<{ name: string; respond: (ctx: CommandContext) => Promise<unknown>; owner: Seen; other: Seen }>([
-	{
-		name: 'an ephemeral defer edited without flags stays private',
-		respond: async ctx => {
-			await ctx.deferReply(true);
-			await ctx.editOrReply({ content: 'owner only' });
+test('ephemeral and public defer/edit/followup visibility rules isolate private replies from channel state', async () => {
+	const cases: { name: string; respond: (ctx: CommandContext) => Promise<unknown>; owner: Seen; other: Seen }[] = [
+		{
+			name: 'an ephemeral defer edited without flags stays private',
+			respond: async ctx => {
+				await ctx.deferReply(true);
+				await ctx.editOrReply({ content: 'owner only' });
+			},
+			owner: [['owner only', 'ephemeral']],
+			other: [],
 		},
-		owner: [['owner only', 'ephemeral']],
-		other: [],
-	},
-	{
-		name: 'the first followup fills an ephemeral defer; later followups keep their own flags',
-		respond: async ctx => {
-			await ctx.deferReply(true);
-			await ctx.followup({ content: 'first followup' });
-			await ctx.followup({ content: 'second followup', flags: MessageFlags.Ephemeral });
+		{
+			name: 'the first followup fills an ephemeral defer; later followups keep their own flags',
+			respond: async ctx => {
+				await ctx.deferReply(true);
+				await ctx.followup({ content: 'first followup' });
+				await ctx.followup({ content: 'second followup', flags: MessageFlags.Ephemeral });
+			},
+			owner: [
+				['first followup', 'ephemeral'],
+				['second followup', 'ephemeral'],
+			],
+			other: [],
 		},
-		owner: [
-			['first followup', 'ephemeral'],
-			['second followup', 'ephemeral'],
-		],
-		other: [],
-	},
-	{
-		name: 'the first followup fills a public defer even when flagged ephemeral',
-		respond: async ctx => {
-			await ctx.deferReply();
-			await ctx.followup({ content: 'public first followup', flags: MessageFlags.Ephemeral });
+		{
+			name: 'the first followup fills a public defer even when flagged ephemeral',
+			respond: async ctx => {
+				await ctx.deferReply();
+				await ctx.followup({ content: 'public first followup', flags: MessageFlags.Ephemeral });
+			},
+			owner: [['public first followup', 'public']],
+			other: [['public first followup', 'public']],
 		},
-		owner: [['public first followup', 'public']],
-		other: [['public first followup', 'public']],
-	},
-	{
-		name: 'an ephemeral original stays private after editResponse',
-		respond: async ctx => {
-			await ctx.write({ content: 'private original', flags: MessageFlags.Ephemeral });
-			await ctx.editResponse({ content: 'private edited' });
+		{
+			name: 'an ephemeral original stays private after editResponse',
+			respond: async ctx => {
+				await ctx.write({ content: 'private original', flags: MessageFlags.Ephemeral });
+				await ctx.editResponse({ content: 'private edited' });
+			},
+			owner: [['private edited', 'ephemeral']],
+			other: [],
 		},
-		owner: [['private edited', 'ephemeral']],
-		other: [],
-	},
-	{
-		name: 'an ephemeral followup after a public original is private',
-		respond: async ctx => {
-			await ctx.write({ content: 'public original' });
-			await ctx.followup({ content: 'private followup', flags: MessageFlags.Ephemeral });
+		{
+			name: 'an ephemeral followup after a public original is private',
+			respond: async ctx => {
+				await ctx.write({ content: 'public original' });
+				await ctx.followup({ content: 'private followup', flags: MessageFlags.Ephemeral });
+			},
+			owner: [
+				['public original', 'public'],
+				['private followup', 'ephemeral'],
+			],
+			other: [['public original', 'public']],
 		},
-		owner: [
-			['public original', 'public'],
-			['private followup', 'ephemeral'],
-		],
-		other: [['public original', 'public']],
-	},
-])('$name', async ({ respond, owner: ownerSees, other: otherSees }) => {
-	const { world, guild, channel, owner, other } = visibilityFixture('visibility');
-	@Declare({ name: 'respond', description: 'Respond' })
-	class Respond extends Command {
-		async run(ctx: CommandContext) {
-			await respond(ctx);
+	];
+
+	for (const { name, respond, owner: ownerSees, other: otherSees } of cases) {
+		const { world, guild, channel, owner, other } = visibilityFixture('visibility');
+		@Declare({ name: 'respond', description: 'Respond' })
+		class Respond extends Command {
+			async run(ctx: CommandContext) {
+				await respond(ctx);
+			}
 		}
-	}
-	const bot = await createMockBot({ commands: [Respond], world });
-	try {
-		await bot.slash({ name: 'respond', user: owner.user, guildId: guild.id, channel });
-		const seen = (userId: string) =>
-			bot
-				.conversation({ userId, channelId: channel.id })
-				.messages.map(message => [message.payload.content, message.visibility]);
-		expect(seen(owner.user.id)).toEqual(ownerSees);
-		expect(seen(other.user.id)).toEqual(otherSees);
-		const ephemeral = bot.inspectChannel(channel.id).messages.filter(message => message.visibility === 'ephemeral');
-		for (const message of ephemeral) {
-			expect(message).toMatchObject({ ownerId: owner.user.id, liveRecipientIds: [owner.user.id] });
+		const bot = await createMockBot({ commands: [Respond], world });
+		try {
+			await bot.slash({ name: 'respond', user: owner.user, guildId: guild.id, channel });
+			const seen = (userId: string) =>
+				bot
+					.conversation({ userId, channelId: channel.id })
+					.messages.map(message => [message.payload.content, message.visibility]);
+			expect(seen(owner.user.id), name).toEqual(ownerSees);
+			expect(seen(other.user.id), name).toEqual(otherSees);
+			const ephemeral = bot.inspectChannel(channel.id).messages.filter(message => message.visibility === 'ephemeral');
+			for (const message of ephemeral) {
+				expect(message).toMatchObject({ ownerId: owner.user.id, liveRecipientIds: [owner.user.id] });
+				expect(bot.world.all.message({ channelId: channel.id }).map(m => m.content)).not.toContain(
+					message.payload.content,
+				);
+			}
+		} finally {
+			await bot.close();
 		}
-	} finally {
-		await bot.close();
 	}
 });
 

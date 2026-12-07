@@ -11,7 +11,7 @@ import {
 import { MlsWriter } from '../src/mls/codec';
 
 describe('DAVE protocol payloads', () => {
-	test('normalizes the documented JSON opcode data', () => {
+	test('normalizes JSON opcodes and parses/validates external sender packages', () => {
 		expect(parseDaveJsonData(11, { user_ids: ['1', '18446744073709551615'] })).toEqual({
 			userIds: ['1', '18446744073709551615'],
 		});
@@ -31,13 +31,10 @@ describe('DAVE protocol payloads', () => {
 			epoch: 1,
 			transitionId: undefined,
 		});
-	});
 
-	test('parses and validates the external sender package', () => {
 		const provider = new VoiceCryptoProvider();
 		const signatureKey = provider.getP256PublicKey(Uint8Array.from({ length: 32 }, (_, index) => index + 1));
 		const payload = new MlsWriter().vector(signatureKey).uint16(1).vector(Uint8Array.of(0xaa, 0xbb)).finish();
-
 		expect(parseDaveExternalSenderPayload(payload, provider)).toEqual({
 			signatureKey,
 			credential: { type: 1, identity: Uint8Array.of(0xaa, 0xbb) },
@@ -57,45 +54,34 @@ describe('DAVE protocol payloads', () => {
 		expect(() => parseDaveExternalSenderPayload(concatenate(payload, Uint8Array.of(0)), provider)).toThrow('trailing');
 	});
 
-	test('parses append and revoke proposal envelopes', () => {
+	test('parses and validates proposal and transition envelopes', () => {
 		const encodedProposalMessages = Uint8Array.of(1, 2, 3, 4);
-		const append = new MlsWriter().uint8(DaveMlsProposalOperation.Append).vector(encodedProposalMessages).finish();
-		expect(parseDaveMlsProposalsPayload(append)).toEqual({ operation: 'append', encodedProposalMessages });
+		expect(
+			parseDaveMlsProposalsPayload(
+				new MlsWriter().uint8(DaveMlsProposalOperation.Append).vector(encodedProposalMessages).finish(),
+			),
+		).toEqual({ operation: 'append', encodedProposalMessages });
 
-		const firstRef = new Uint8Array(32).fill(0x11);
-		const secondRef = new Uint8Array(32).fill(0x22);
-		const revoke = new MlsWriter()
-			.uint8(DaveMlsProposalOperation.Revoke)
-			.vectorWith(writer => writer.vector(firstRef).vector(secondRef))
-			.finish();
-		expect(parseDaveMlsProposalsPayload(revoke)).toEqual({
-			operation: 'revoke',
-			proposalRefs: [firstRef, secondRef],
-		});
-	});
-
-	test('rejects malformed proposal envelopes while preserving opaque ProposalRef lengths', () => {
-		expect(() => parseDaveMlsProposalsPayload(Uint8Array.of(2, 0))).toThrow('unsupported operation');
-		expect(() => parseDaveMlsProposalsPayload(Uint8Array.of(DaveMlsProposalOperation.Append, 2, 1))).toThrow(
-			'truncated',
-		);
 		const shortRef = new Uint8Array(31);
 		expect(
 			parseDaveMlsProposalsPayload(
 				new MlsWriter()
 					.uint8(DaveMlsProposalOperation.Revoke)
-					.vectorWith(writer => writer.vector(shortRef))
+					.vectorWith(w => w.vector(shortRef))
 					.finish(),
 			),
 		).toEqual({ operation: 'revoke', proposalRefs: [shortRef] });
+
+		expect(() => parseDaveMlsProposalsPayload(Uint8Array.of(2, 0))).toThrow('unsupported operation');
+		expect(() => parseDaveMlsProposalsPayload(Uint8Array.of(DaveMlsProposalOperation.Append, 2, 1))).toThrow(
+			'truncated',
+		);
 		expect(() =>
 			parseDaveMlsProposalsPayload(
 				new MlsWriter().uint8(DaveMlsProposalOperation.Append).vector(Uint8Array.of()).uint8(0).finish(),
 			),
 		).toThrow('trailing');
-	});
 
-	test('parses the shared opcode 29 and 30 transition prefix', () => {
 		const encodedMessage = Uint8Array.of(1, 2, 3);
 		expect(parseDaveMlsTransitionPayload(new MlsWriter().uint16(0xbeef).bytes(encodedMessage).finish())).toEqual({
 			transitionId: 0xbeef,

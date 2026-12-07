@@ -8,22 +8,21 @@ import {
 } from '../src/protocol';
 
 describe('scaler protocol', () => {
-	it('round-trips JSON messages', () => {
+	it('round-trips JSON messages and compares auth tokens safely across lengths', () => {
 		const message = {
 			type: 'HELLO_ACK' as const,
 			version: SCALER_PROTOCOL_VERSION,
 			masterId: 'master-1',
 		};
 		expect(parseProtocolMessage(stringifyProtocolMessage(message))).toEqual(message);
+		expect(authenticationTokensEqual('secret', 'secret')).toBe(true);
+		expect(authenticationTokensEqual('short', 'a much longer secret')).toBe(false);
 	});
 
-	it('rejects unknown protocol versions', () => {
+	it('rejects unknown protocol versions, invalid shard topologies, and non-JSON payloads', () => {
 		expect(() => parseProtocolMessage('{"type":"HELLO_ACK","version":2,"masterId":"master"}')).toThrow(
 			ProtocolValidationError,
 		);
-	});
-
-	it('rejects invalid shard topology', () => {
 		expect(() =>
 			parseProtocolMessage(
 				JSON.stringify({
@@ -36,14 +35,6 @@ describe('scaler protocol', () => {
 				}),
 			),
 		).toThrow(/shardStart must be lower/);
-	});
-
-	it('compares authentication tokens without requiring equal input lengths', () => {
-		expect(authenticationTokensEqual('secret', 'secret')).toBe(true);
-		expect(authenticationTokensEqual('short', 'a much longer secret')).toBe(false);
-	});
-
-	it('rejects values JSON cannot encode', () => {
 		expect(() =>
 			stringifyProtocolMessage({
 				type: 'WORKER_MSG',

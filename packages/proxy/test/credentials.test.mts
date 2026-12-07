@@ -3,7 +3,7 @@ import { createServiceCredential, hashServiceCredential } from '../src';
 import { createCredentialAuthenticator } from '../src/credentials';
 
 describe('service credentials', () => {
-	test('authenticates hashed credentials and supports rotation', () => {
+	test('authenticates rotated hashed credentials and rejects malformed configuration', () => {
 		const first = createServiceCredential('workers');
 		const second = createServiceCredential('workers');
 		const authenticate = createCredentialAuthenticator([first.hash, second.hash]);
@@ -12,9 +12,7 @@ describe('service credentials', () => {
 		assert.equal(authenticate(second.credential), 'workers');
 		assert.equal(authenticate('wrong'), undefined);
 		assert.notEqual(first.hash, hashServiceCredential('workers', first.credential));
-	});
 
-	test('rejects malformed and empty configuration', () => {
 		assert.throws(() => createCredentialAuthenticator([]), /at least one/);
 		assert.throws(() => createCredentialAuthenticator(['plaintext']), /invalid service credential hash/);
 		assert.throws(() => createServiceCredential(''), /serviceId/);

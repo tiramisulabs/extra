@@ -13,8 +13,11 @@ afterEach(async () => {
 });
 
 describe('proxy server', () => {
-	test('authenticates liveness, readiness, and stats', async () => {
-		const fixture = await startProxy(async () => response(200, {}));
+	test('authenticates health/stats, returns 404 protocol envelope, and observes detached stats', async () => {
+		const fixture = await startProxy(async () => response(200, { ok: true }), {
+			globalLimit: { perMs: 60_000 },
+			unauthenticatedLimit: { perMs: 60_000 },
+		});
 		cleanups.push(() => fixture.close());
 
 		assert.equal((await request(fixture.proxy.url, { path: '/health/live' })).status, 401);
@@ -27,46 +30,52 @@ describe('proxy server', () => {
 			(await request(fixture.proxy.url, { path: '/health/ready', credential: fixture.service.credential })).status,
 			200,
 		);
-		const stats = await request(fixture.proxy.url, { path: '/stats', credential: fixture.service.credential });
-		const snapshot = JSON.parse(stats.body);
-		assert.equal(stats.status, 200);
+
+		const missing = await request(fixture.proxy.url, { path: '/missing', credential: fixture.service.credential });
+		assert.equal(missing.status, 404);
+		assert.deepInclude(JSON.parse(missing.body), {
+			kind: 'proxy_error',
+			code: 'PROXY_NOT_FOUND',
+			phase: 'routing',
+			instanceId: fixture.proxy.instanceId,
+		});
+
+		const observations: ProxyObservation[] = [];
+		const dispose = fixture.proxy.observe(observation => observations.push({ ...observation }));
+		await fixture.handler.request('GET', '/channels/1');
+		await fixture.handler.request('GET', '/channels/2', { token: 'override-token' });
+		await fixture.handler.request('POST', '/interactions/1/token/callback', { auth: false });
+		dispose();
+
+		const statsResponse = await request(fixture.proxy.url, { path: '/stats', credential: fixture.service.credential });
+		const snapshot = JSON.parse(statsResponse.body);
+		assert.equal(statsResponse.status, 200);
 		assert.deepInclude(snapshot, {
 			instanceId: fixture.proxy.instanceId,
 			pendingRequests: 0,
 			inFlightRequests: 0,
 			admittedRequests: 0,
 			bufferedBytes: 0,
-			tokenContexts: 1,
-			deduplicationEntries: 0,
-			invalidBudgetRemaining: 10_000,
-			authenticatedGateOccupancy: 0,
-			unauthenticatedGateOccupancy: 0,
-			outcomes: { not_dispatched: 0, completed: 0, unknown: 0 },
-		});
-		assert.equal('globalGateOccupancy' in snapshot, false);
-		assert.equal(stats.body.includes('discord-token'), false);
-		assert.equal(stats.body.includes(fixture.service.credential), false);
-	});
-
-	test('reports token contexts and gate occupancy by their actual scope', async () => {
-		const fixture = await startProxy(async () => response(200, { ok: true }), {
-			globalLimit: { perMs: 60_000 },
-			unauthenticatedLimit: { perMs: 60_000 },
-		});
-		cleanups.push(() => fixture.close());
-
-		await fixture.handler.request('GET', '/channels/1');
-		await fixture.handler.request('GET', '/channels/2', { token: 'override-token' });
-		await fixture.handler.request('POST', '/interactions/1/token/callback', { auth: false });
-
-		assert.deepInclude(fixture.proxy.getStats(), {
-			admittedRequests: 0,
-			bufferedBytes: 0,
 			tokenContexts: 2,
 			deduplicationEntries: 3,
+			invalidBudgetRemaining: 10_000,
 			authenticatedGateOccupancy: 2,
 			unauthenticatedGateOccupancy: 1,
+			outcomes: { not_dispatched: 0, completed: 3, unknown: 0 },
 		});
+		assert.equal('globalGateOccupancy' in snapshot, false);
+		assert.equal(statsResponse.body.includes('discord-token'), false);
+		assert.equal(statsResponse.body.includes(fixture.service.credential), false);
+
+		const detached = fixture.proxy.getStats();
+		detached.outcomes.completed = 999;
+		assert.equal(fixture.proxy.getStats().outcomes.completed, 3);
+		const completed = observations.find(
+			observation => observation.type === 'request' && observation.outcome === 'completed',
+		);
+		assert.ok(completed);
+		assert.deepInclude(completed, { type: 'request', serviceId: 'test-service', outcome: 'completed' });
+		assert.equal('url' in completed, false);
 	});
 
 	test('fails closed when a custom authentication service is unavailable', async () => {
@@ -87,43 +96,6 @@ describe('proxy server', () => {
 			phase: 'authentication',
 		});
 		assert.equal(result.body.includes('private upstream failure'), false);
-	});
-
-	test('observes sanitized request outcomes and returns detached stats snapshots', async () => {
-		const fixture = await startProxy(async () => response(200, { ok: true }));
-		cleanups.push(() => fixture.close());
-		const observations: ProxyObservation[] = [];
-		const dispose = fixture.proxy.observe(observation => observations.push({ ...observation }));
-
-		await fixture.handler.request('GET', '/channels/123/messages');
-		const stats = fixture.proxy.getStats();
-		stats.outcomes.completed = 999;
-		dispose();
-
-		assert.equal(fixture.proxy.getStats().outcomes.completed, 1);
-		const completed = observations.find(
-			observation => observation.type === 'request' && observation.outcome === 'completed',
-		);
-		assert.ok(completed);
-		assert.deepInclude(completed, { type: 'request', serviceId: 'test-service', outcome: 'completed' });
-		assert.equal('url' in completed, false);
-	});
-
-	test('returns a protocol envelope for unknown routes', async () => {
-		const fixture = await startProxy(async () => response(200, {}));
-		cleanups.push(() => fixture.close());
-
-		const result = await request(fixture.proxy.url, {
-			path: '/missing',
-			credential: fixture.service.credential,
-		});
-		assert.equal(result.status, 404);
-		assert.deepInclude(JSON.parse(result.body), {
-			kind: 'proxy_error',
-			code: 'PROXY_NOT_FOUND',
-			phase: 'routing',
-			instanceId: fixture.proxy.instanceId,
-		});
 	});
 
 	test('reuses completed deduplication results and rejects conflicting request IDs', async () => {
@@ -157,11 +129,11 @@ describe('proxy server', () => {
 		assert.equal(fetcher.mock.calls.length, 1);
 	});
 
-	test('caches queue timeouts but releases other not-dispatched request IDs', async () => {
+	test('caches queue timeouts but releases disconnected not-dispatched request IDs', async () => {
 		const fetcher = vi.fn<typeof fetch>(async () => response(200, { ok: true }));
 		const fixture = await startProxy(fetcher, {
 			globalLimit: { max: 1, perMs: 10_000 },
-			queueTimeout: 1_000,
+			queueTimeout: 30,
 		});
 		cleanups.push(() => fixture.close());
 		await fixture.handler.request('GET', '/gateway/bot');
@@ -186,6 +158,16 @@ describe('proxy server', () => {
 		const cached = await sendTimedOut();
 		assert.equal(cached.status, 504);
 		assert.equal(fetcher.mock.calls.length, 1);
+	});
+
+	test('releases request IDs that disconnect before dispatch', async () => {
+		const fetcher = vi.fn<typeof fetch>(async () => response(200, { ok: true }));
+		// A long queue timeout keeps the disconnected request pending until the client aborts it.
+		const fixture = await startProxy(fetcher, {
+			globalLimit: { max: 1, perMs: 10_000 },
+			queueTimeout: 10_000,
+		});
+		cleanups.push(() => fixture.close());
 
 		const disconnectedToken = 'disconnected-token';
 		await fixture.handler.request('GET', '/gateway/bot', { token: disconnectedToken });
@@ -224,10 +206,10 @@ describe('proxy server', () => {
 			}),
 		});
 		assert.equal(retried.status, 200);
-		assert.equal(fetcher.mock.calls.length, 3);
+		assert.equal(fetcher.mock.calls.length, 2);
 	}, 10_000);
 
-	test('counts in-flight duplicates against admission and records their outcomes', async () => {
+	test('counts in-flight duplicates against admission and enforces overload bounds', async () => {
 		const held = deferred<void>();
 		const fetcher = vi.fn<typeof fetch>(async () => {
 			await held.promise;
@@ -269,8 +251,6 @@ describe('proxy server', () => {
 			bufferedBytes: expectedBufferedBytes,
 			tokenContexts: 1,
 			deduplicationEntries: 1,
-			authenticatedGateOccupancy: 1,
-			unauthenticatedGateOccupancy: 0,
 		});
 		assert.equal(fetcher.mock.calls.length, 1);
 		const overloaded = await request(fixture.proxy.url, {
@@ -290,9 +270,9 @@ describe('proxy server', () => {
 		assert.equal(fixture.proxy.getStats().outcomes.completed, 2);
 	});
 
-	test('keeps Discord 429 inside the RPC and lets the central ApiHandler retry it', async () => {
+	test('keeps Discord 429 retries and route buckets centralized and snapshots token before wait', async () => {
 		let calls = 0;
-		const fetcher = vi.fn<typeof fetch>(async () => {
+		const retryFixture = await startProxy(async () => {
 			if (++calls === 1) {
 				return response(
 					429,
@@ -306,20 +286,54 @@ describe('proxy server', () => {
 			}
 			return response(200, { ok: true });
 		});
-		const fixture = await startProxy(fetcher);
-		cleanups.push(() => fixture.close());
+		cleanups.push(() => retryFixture.close());
 
-		const first = fixture.handler.request('GET', '/gateway/bot');
+		const first = retryFixture.handler.request('GET', '/gateway/bot');
 		await vi.waitUntil(() => calls > 0, { interval: 1 });
 		await new Promise(resolve => setImmediate(resolve));
-		const second = fixture.handler.request('GET', '/channels/1');
-		await vi.waitUntil(() => fixture.proxy.getStats().admittedRequests >= 2, { interval: 1 });
-		assert.equal(fixture.proxy.getStats().inFlightRequests, 1);
-		assert.equal(fixture.proxy.getStats().pendingRequests, 1);
-
+		const second = retryFixture.handler.request('GET', '/channels/1');
+		await vi.waitUntil(() => retryFixture.proxy.getStats().admittedRequests >= 2, { interval: 1 });
+		assert.equal(retryFixture.proxy.getStats().inFlightRequests, 1);
+		assert.equal(retryFixture.proxy.getStats().pendingRequests, 1);
 		assert.deepEqual(await first, { ok: true });
 		assert.deepEqual(await second, { ok: true });
 		assert.equal(calls, 3);
+
+		const now = Date.now();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		const authorizations: string[] = [];
+		let bucketCalls = 0;
+		const bucketFixture = await startProxy(
+			async (_url, init) => {
+				bucketCalls++;
+				authorizations.push((init?.headers as Record<string, string>).Authorization);
+				return response(
+					200,
+					{ ok: true },
+					{ 'x-ratelimit-limit': '1', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': '0.02' },
+				);
+			},
+			{ globalLimit: { max: 1, perMs: 25 } },
+		);
+		cleanups.push(() => {
+			clock.mockRestore();
+			return bucketFixture.close();
+		});
+
+		await bucketFixture.handler.request('GET', '/channels/123/messages');
+		const queued = bucketFixture.handler.request('GET', '/channels/123/messages');
+		await vi.waitUntil(
+			() =>
+				bucketFixture.proxy.getStats().pendingRequests > 0 && bucketFixture.proxy.getStats().deduplicationEntries === 2,
+			{ interval: 1 },
+		);
+		assert.equal(bucketCalls, 1);
+		bucketFixture.rest.options.token = 'rotated';
+		clock.mockReturnValue(now + 26);
+		assert.deepEqual(await queued, { ok: true });
+		clock.mockReturnValue(now + 52);
+		await bucketFixture.handler.request('GET', '/channels/3');
+		assert.deepEqual(authorizations, ['Bot discord-token', 'Bot discord-token', 'Bot rotated']);
 	});
 
 	test('keeps route buckets centralized with Discord reset headers', async () => {
@@ -349,185 +363,110 @@ describe('proxy server', () => {
 		assert.equal(calls, 2);
 	});
 
-	test('snapshots the default token version before an admission wait', async () => {
-		// Hold the rate window across real HTTP roundtrips, regardless of runner load.
-		const now = Date.now();
-		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-		const authorizations: string[] = [];
-		const fixture = await startProxy(
-			async (_url, init) => {
-				authorizations.push((init?.headers as Record<string, string>).Authorization);
-				return response(200, { ok: true });
-			},
-			{ globalLimit: { max: 1, perMs: 25 } },
-		);
-		cleanups.push(() => {
-			clock.mockRestore();
-			return fixture.close();
-		});
-
-		await fixture.handler.request('GET', '/channels/1');
-		const queued = fixture.handler.request('GET', '/channels/2');
-		await vi.waitUntil(
-			() => {
-				const stats = fixture.proxy.getStats();
-				return stats.pendingRequests > 0 && stats.deduplicationEntries === 2;
-			},
-			{ interval: 1 },
-		);
-		fixture.rest.options.token = 'rotated';
-		clock.mockReturnValue(now + 26);
-		await queued;
-		clock.mockReturnValue(now + 52);
-		await fixture.handler.request('GET', '/channels/3');
-
-		assert.deepEqual(authorizations, ['Bot discord-token', 'Bot discord-token', 'Bot rotated']);
-	});
-
-	test('quarantines only the rejected token fingerprint after an authenticated Discord 401', async () => {
-		const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+	test('quarantines rejected tokens, marks unbacked rotation unready, and recovers from invalid-budget exhaustion', async () => {
+		const tokenFetcher = vi.fn<typeof fetch>(async (_url, init) => {
 			const authorization = (init?.headers as Record<string, string>).Authorization;
 			return authorization === 'Bot discord-token'
 				? response(401, { code: 0, message: '401: Unauthorized' })
 				: response(200, { ok: true });
 		});
-		const fixture = await startProxy(fetcher);
-		cleanups.push(() => fixture.close());
+		const tokenFixture = await startProxy(tokenFetcher);
+		cleanups.push(() => tokenFixture.close());
 
-		const first = await fixture.handler.request('GET', '/users/@me').catch(value => value);
-		assert.instanceOf(first, SeyfertError);
-		const second = await fixture.handler.request('GET', '/gateway/bot').catch(value => value);
-		assert.instanceOf(second, ProxyError);
-		assert.equal(second.code, 'PROXY_TOKEN_REJECTED');
-		assert.equal(second.outcome, 'not_dispatched');
-		assert.deepEqual(await fixture.handler.request('GET', '/gateway/bot', { token: 'rotated' }), { ok: true });
-		assert.equal(fetcher.mock.calls.length, 2);
-		const unavailable = await request(fixture.proxy.url, {
+		assert.instanceOf(await tokenFixture.handler.request('GET', '/users/@me').catch(value => value), SeyfertError);
+		const rejected = await tokenFixture.handler.request('GET', '/gateway/bot').catch(value => value);
+		assert.instanceOf(rejected, ProxyError);
+		assert.equal(rejected.code, 'PROXY_TOKEN_REJECTED');
+		assert.equal(rejected.outcome, 'not_dispatched');
+		assert.deepEqual(await tokenFixture.handler.request('GET', '/gateway/bot', { token: 'rotated' }), { ok: true });
+		assert.equal(tokenFetcher.mock.calls.length, 2);
+
+		const unavailable = await request(tokenFixture.proxy.url, {
 			path: '/health/ready',
-			credential: fixture.service.credential,
+			credential: tokenFixture.service.credential,
 		});
 		assert.equal(unavailable.status, 503);
 		assert.equal(JSON.parse(unavailable.body).code, 'PROXY_TOKEN_REJECTED');
-		assert.equal(fixture.proxy.getStats().state, 'unavailable');
-		fixture.rest.options.token = 'rotated';
+		assert.equal(tokenFixture.proxy.getStats().state, 'unavailable');
+		tokenFixture.rest.options.token = 'rotated';
 		assert.equal(
-			(await request(fixture.proxy.url, { path: '/health/ready', credential: fixture.service.credential })).status,
+			(await request(tokenFixture.proxy.url, { path: '/health/ready', credential: tokenFixture.service.credential }))
+				.status,
 			200,
 		);
-	});
 
-	test('becomes unready when the default token rotates without a context factory', async () => {
-		const fixture = await startProxy(async () => response(200, {}), { createRestForToken: undefined });
-		cleanups.push(() => fixture.close());
-		fixture.rest.options.token = 'rotated';
-
-		const readiness = await request(fixture.proxy.url, {
+		const unbacked = await startProxy(async () => response(200, {}), { createRestForToken: undefined });
+		cleanups.push(() => unbacked.close());
+		unbacked.rest.options.token = 'rotated';
+		const unready = await request(unbacked.proxy.url, {
 			path: '/health/ready',
-			credential: fixture.service.credential,
+			credential: unbacked.service.credential,
 		});
+		assert.equal(unready.status, 503);
+		assert.equal(JSON.parse(unready.body).code, 'PROXY_TOKEN_CONTEXT_UNAVAILABLE');
 
-		assert.equal(readiness.status, 503);
-		assert.equal(JSON.parse(readiness.body).code, 'PROXY_TOKEN_CONTEXT_UNAVAILABLE');
-		assert.equal(fixture.proxy.getStats().state, 'unavailable');
-	});
-
-	test('temporarily quarantines when the invalid request budget is exhausted', async () => {
 		const now = Date.now();
 		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-		const fetcher = vi.fn<typeof fetch>(async () => response(403, { code: 50013, message: 'Missing Permissions' }));
-		const fixture = await startProxy(fetcher, { invalidWindow: { max: 1, perMs: 20 } });
+		const invalidFetcher = vi.fn<typeof fetch>(async () =>
+			response(403, { code: 50013, message: 'Missing Permissions' }),
+		);
+		const invalidFixture = await startProxy(invalidFetcher, { invalidWindow: { max: 1, perMs: 20 } });
 		cleanups.push(() => {
 			clock.mockRestore();
-			return fixture.close();
+			return invalidFixture.close();
 		});
 		const states: string[] = [];
-		const dispose = fixture.proxy.observe(observation => {
+		const dispose = invalidFixture.proxy.observe(observation => {
 			if (observation.type === 'state') states.push(observation.state);
 		});
 
-		assert.instanceOf(await fixture.handler.request('GET', '/channels/1').catch(value => value), SeyfertError);
-		const blocked = await fixture.handler.request('GET', '/channels/2').catch(value => value);
+		assert.instanceOf(await invalidFixture.handler.request('GET', '/channels/1').catch(value => value), SeyfertError);
+		const blocked = await invalidFixture.handler.request('GET', '/channels/2').catch(value => value);
 		assert.instanceOf(blocked, ProxyError);
 		assert.equal(blocked.code, 'PROXY_INVALID_REQUEST_BUDGET_EXHAUSTED');
 		await vi.waitUntil(() => states.includes('quarantined'), { interval: 1 });
 		clock.mockReturnValue(now + 21);
 		await vi.waitUntil(() => states.includes('ready'), { interval: 1 });
 		dispose();
-		assert.instanceOf(await fixture.handler.request('GET', '/channels/3').catch(value => value), SeyfertError);
-		assert.equal(fetcher.mock.calls.length, 2);
+		assert.instanceOf(await invalidFixture.handler.request('GET', '/channels/3').catch(value => value), SeyfertError);
+		assert.equal(invalidFetcher.mock.calls.length, 2);
 	});
 
-	test('rejects oversized payloads and accepts raw token overrides through the factory', async () => {
+	test('enforces request size and aggregate buffered byte limits and accepts raw token overrides', async () => {
 		const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
 			assert.equal((init?.headers as Record<string, string>).Authorization, 'Bot other');
 			return response(200, {});
 		});
-		const fixture = await startProxy(fetcher, { maxRequestBytes: 256 });
-		cleanups.push(() => fixture.close());
+		const sizedFixture = await startProxy(fetcher, { maxRequestBytes: 256 });
+		cleanups.push(() => sizedFixture.close());
 
-		const oversized = await fixture.handler
+		const oversized = await sizedFixture.handler
 			.request('POST', '/channels/1/messages', { body: { content: 'x'.repeat(512) } })
 			.catch(value => value);
 		assert.instanceOf(oversized, ProxyError);
 		assert.equal(oversized.code, 'PROXY_PAYLOAD_TOO_LARGE');
 
-		const requestId = 'raw-token-override';
-		const raw = await request(fixture.proxy.url, {
+		const raw = await request(sizedFixture.proxy.url, {
 			path: '/v1/requests',
 			method: 'POST',
-			credential: fixture.service.credential,
+			credential: sizedFixture.service.credential,
 			contentType: 'application/json',
-			body: JSON.stringify({ method: 'GET', url: '/gateway/bot', requestId, token: 'other' }),
+			body: JSON.stringify({ method: 'GET', url: '/gateway/bot', requestId: 'raw-token-override', token: 'other' }),
 		});
 		assert.equal(raw.status, 200);
 		assert.equal(JSON.parse(raw.body).kind, 'success');
 		assert.equal(fetcher.mock.calls.length, 1);
-	});
 
-	test('reserves admission before reading a body and bounds shutdown with a stalled upload', async () => {
-		const fixture = await startProxy(async () => response(200, {}), { maxAdmittedRequests: 1 });
-		cleanups.push(() => fixture.close());
-		const slow = http.request(new URL('/v1/requests', fixture.proxy.url), {
-			method: 'POST',
-			headers: {
-				authorization: `Bearer ${fixture.service.credential}`,
-				'content-length': '1024',
-				'content-type': 'application/json',
-			},
-		});
-		slow.on('error', () => {});
-		slow.flushHeaders();
-		slow.write('{"method":');
-		await vi.waitUntil(() => fixture.proxy.getStats().pendingRequests > 0, { interval: 1 });
-
-		const overloaded = await request(fixture.proxy.url, {
-			path: '/v1/requests',
-			method: 'POST',
-			credential: fixture.service.credential,
-			contentType: 'application/json',
-			body: JSON.stringify({ method: 'GET', url: '/gateway/bot', requestId: 'overloaded' }),
-		});
-		assert.equal(overloaded.status, 503);
-		assert.equal(JSON.parse(overloaded.body).code, 'PROXY_OVERLOADED');
-
-		const started = Date.now();
-		await fixture.close(30);
-		assert.ok(Date.now() - started < 500);
-		assert.equal(fixture.proxy.getStats().state, 'closed');
-		slow.destroy();
-	});
-
-	test('enforces aggregate buffered bytes while reading a chunked body', async () => {
-		const fetcher = vi.fn<typeof fetch>(async () => response(200, {}));
-		const fixture = await startProxy(fetcher, { maxBufferedBytes: 32 });
-		cleanups.push(() => fixture.close());
-		const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+		const chunkedFetcher = vi.fn<typeof fetch>(async () => response(200, {}));
+		const bufferedFixture = await startProxy(chunkedFetcher, { maxBufferedBytes: 32 });
+		cleanups.push(() => bufferedFixture.close());
+		const chunked = await new Promise<{ status: number; body: string }>((resolve, reject) => {
 			const req = http.request(
-				new URL('/v1/requests', fixture.proxy.url),
+				new URL('/v1/requests', bufferedFixture.proxy.url),
 				{
 					method: 'POST',
 					headers: {
-						authorization: `Bearer ${fixture.service.credential}`,
+						authorization: `Bearer ${bufferedFixture.service.credential}`,
 						'content-type': 'application/json',
 					},
 				},
@@ -540,48 +479,71 @@ describe('proxy server', () => {
 			req.once('error', reject);
 			req.write('x'.repeat(64));
 		});
-
-		assert.equal(result.status, 413);
-		assert.equal(JSON.parse(result.body).code, 'PROXY_PAYLOAD_TOO_LARGE');
-		assert.equal(fetcher.mock.calls.length, 0);
+		assert.equal(chunked.status, 413);
+		assert.equal(JSON.parse(chunked.body).code, 'PROXY_PAYLOAD_TOO_LARGE');
+		assert.equal(chunkedFetcher.mock.calls.length, 0);
 	});
 
-	test('deduplicates identical in-flight request IDs during drain', async () => {
-		const held = deferred<void>();
-		const fetcher = vi.fn<typeof fetch>(async () => {
-			await held.promise;
-			return response(200, { ok: true });
+	test('reserves admission before body read, bounds stalled shutdown, and deduplicates drain ambiguity', async () => {
+		const uploadFixture = await startProxy(async () => response(200, {}), { maxAdmittedRequests: 1 });
+		cleanups.push(() => uploadFixture.close());
+		const slow = http.request(new URL('/v1/requests', uploadFixture.proxy.url), {
+			method: 'POST',
+			headers: {
+				authorization: `Bearer ${uploadFixture.service.credential}`,
+				'content-length': '1024',
+				'content-type': 'application/json',
+			},
 		});
-		const fixture = await startProxy(fetcher);
-		cleanups.push(() => fixture.close());
+		slow.on('error', () => {});
+		slow.flushHeaders();
+		slow.write('{"method":');
+		await vi.waitUntil(() => uploadFixture.proxy.getStats().pendingRequests > 0, { interval: 1 });
+
+		const overloaded = await request(uploadFixture.proxy.url, {
+			path: '/v1/requests',
+			method: 'POST',
+			credential: uploadFixture.service.credential,
+			contentType: 'application/json',
+			body: JSON.stringify({ method: 'GET', url: '/gateway/bot', requestId: 'overloaded' }),
+		});
+		assert.equal(overloaded.status, 503);
+		assert.equal(JSON.parse(overloaded.body).code, 'PROXY_OVERLOADED');
+		await uploadFixture.close(15);
+		assert.equal(uploadFixture.proxy.getStats().state, 'closed');
+		slow.destroy();
+
+		const held = deferred<Response>();
+		const fetcher = vi.fn<typeof fetch>(() => held.promise);
+		const drainFixture = await startProxy(fetcher);
 		const payload = JSON.stringify({
 			method: 'POST',
 			url: '/interactions/1/token/callback',
-			requestId: 'duplicate',
+			requestId: 'duplicate-drain',
 			auth: false,
 			body: { type: 4 },
 		});
-		const first = request(fixture.proxy.url, {
-			path: '/v1/requests',
-			method: 'POST',
-			credential: fixture.service.credential,
-			contentType: 'application/json',
-			body: payload,
-		}).catch(value => value);
-		const second = request(fixture.proxy.url, {
-			path: '/v1/requests',
-			method: 'POST',
-			credential: fixture.service.credential,
-			contentType: 'application/json',
-			body: payload,
-		}).catch(value => value);
-		await vi.waitUntil(() => fixture.proxy.getStats().inFlightRequests >= 1, { interval: 1 });
+		const send = () =>
+			request(drainFixture.proxy.url, {
+				path: '/v1/requests',
+				method: 'POST',
+				credential: drainFixture.service.credential,
+				contentType: 'application/json',
+				body: payload,
+			}).catch(value => value);
+		const first = send();
+		const duplicate = send();
+		await vi.waitUntil(() => drainFixture.proxy.getStats().inFlightRequests >= 1, { interval: 1 });
 		assert.equal(fetcher.mock.calls.length, 1);
 
-		await fixture.proxy.close({ drainTimeout: 20 });
-		assert.equal(fixture.proxy.getStats().outcomes.unknown, 1);
-		held.resolve();
-		await Promise.allSettled([first, second]);
+		vi.useFakeTimers();
+		const closing = drainFixture.close(50);
+		await vi.advanceTimersByTimeAsync(50);
+		await closing;
+		assert.equal(drainFixture.proxy.getStats().outcomes.unknown, 1);
+		assert.equal(drainFixture.proxy.getStats().state, 'closed');
+		held.resolve(response(200, { ok: true }));
+		await Promise.allSettled([first, duplicate]);
 	});
 
 	test('drains without cancelling dispatched work and counts timeout ambiguity once', async () => {

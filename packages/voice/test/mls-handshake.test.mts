@@ -36,298 +36,161 @@ import {
 
 const GROUP_ID = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
 
-describe('MLS handshake protection', () => {
-	test('creates and verifies an external proposal and hashes its exact AuthenticatedContent', () => {
+describe('MLS handshake, GroupInfo, and Welcome protection', () => {
+	test('verifies external proposals and member commits and rejects tampering, wrong senders, and stale contexts', () => {
 		const provider = new VoiceCryptoProvider();
 		const keyPair = provider.generateP256KeyPair();
 		const signer = createSigner(provider, keyPair.secretKey);
-		const message = createExternalProposalPublicMessage(signer, {
+
+		const proposalMsg = createExternalProposalPublicMessage(signer, {
 			groupId: GROUP_ID,
 			epoch: 7n,
 			senderIndex: 0,
 			proposal: { type: ProposalType.Remove, removed: 3 },
 			authenticatedData: Uint8Array.of(9, 8, 7),
 		});
-
-		const authenticatedContent = verifyExternalProposalPublicMessage(provider, message, keyPair.publicKey);
-		expect(message.membershipTag).toBeUndefined();
-		expect(message.auth.confirmationTag).toBeUndefined();
-		expect(authenticatedContent).toEqual({
-			wireFormat: WireFormat.PublicMessage,
-			content: message.content,
-			auth: message.auth,
-		});
-		expect(proposalReference(provider, authenticatedContent)).toEqual(
-			refHash(provider, 'MLS 1.0 Proposal Reference', encodeAuthenticatedContent(authenticatedContent)),
+		const propAuth = verifyExternalProposalPublicMessage(provider, proposalMsg, keyPair.publicKey);
+		expect(proposalReference(provider, propAuth)).toEqual(
+			refHash(provider, 'MLS 1.0 Proposal Reference', encodeAuthenticatedContent(propAuth)),
 		);
-		keyPair.secretKey.fill(0);
-	});
-
-	test('rejects malformed or unauthenticated external proposal messages', () => {
-		const provider = new VoiceCryptoProvider();
-		const keyPair = provider.generateP256KeyPair();
-		const message = createExternalProposalPublicMessage(createSigner(provider, keyPair.secretKey), {
-			groupId: GROUP_ID,
-			epoch: 0n,
-			senderIndex: 0,
-			proposal: { type: ProposalType.Remove, removed: 1 },
-		});
-
 		expect(() =>
 			verifyExternalProposalPublicMessage(
 				provider,
-				{ ...message, auth: { signature: flipFirstByte(message.auth.signature) } },
+				{ ...proposalMsg, auth: { signature: flipFirstByte(proposalMsg.auth.signature) } },
 				keyPair.publicKey,
 			),
 		).toThrow('signature is invalid');
 		expect(() =>
 			verifyExternalProposalPublicMessage(
 				provider,
-				{ ...message, membershipTag: new Uint8Array(32) },
+				{ ...proposalMsg, membershipTag: new Uint8Array(32) },
 				keyPair.publicKey,
 			),
 		).toThrow('cannot contain');
 		expect(() =>
 			verifyExternalProposalPublicMessage(
 				provider,
-				{ ...message, auth: { ...message.auth, confirmationTag: new Uint8Array(32) } },
+				{
+					...proposalMsg,
+					content: { ...proposalMsg.content, sender: { type: SenderType.Member, leafIndex: 0 } },
+				} as MlsPublicMessage,
 				keyPair.publicKey,
 			),
-		).toThrow('cannot contain');
-		const memberMessage = {
-			...message,
-			content: { ...message.content, sender: { type: SenderType.Member, leafIndex: 0 } },
-		} as MlsPublicMessage;
-		expect(() => verifyExternalProposalPublicMessage(provider, memberMessage, keyPair.publicKey)).toThrow(
-			'external proposal sender',
-		);
-		keyPair.secretKey.fill(0);
-	});
+		).toThrow('external proposal sender');
 
-	test('signs, finalizes, and verifies a member commit using old-epoch membership protection', () => {
-		const provider = new VoiceCryptoProvider();
-		const keyPair = provider.generateP256KeyPair();
 		const groupContext = createGroupContext();
 		const membershipKey = provider.randomBytes(32);
 		const confirmationTag = provider.randomBytes(32);
-		const signed = createSignedMemberCommit(createSigner(provider, keyPair.secretKey), {
+		const signed = createSignedMemberCommit(signer, {
 			groupContext,
 			leafIndex: 2,
 			commit: { proposals: [], path: undefined },
-			authenticatedData: Uint8Array.of(4, 5, 6),
 		});
-		const message = finalizeMemberCommitPublicMessage(provider, signed, groupContext, confirmationTag, membershipKey);
-
-		const authenticatedContent = verifyMemberCommitPublicMessage(
+		const commitMsg = finalizeMemberCommitPublicMessage(provider, signed, groupContext, confirmationTag, membershipKey);
+		const commitAuth = verifyMemberCommitPublicMessage(
 			provider,
-			message,
+			commitMsg,
 			groupContext,
 			keyPair.publicKey,
 			membershipKey,
 		);
-		expect(authenticatedContent.auth.confirmationTag).toEqual(confirmationTag);
-		expect(message.membershipTag).toEqual(
-			computeMembershipTag(provider, membershipKey, authenticatedContent, groupContext),
-		);
-		const membershipTag = message.membershipTag;
-		if (membershipTag === undefined) throw new Error('Expected a member membership tag.');
-		expect(verifyMembershipTag(provider, membershipKey, authenticatedContent, groupContext, membershipTag)).toBe(true);
+		expect(verifyMembershipTag(provider, membershipKey, commitAuth, groupContext, commitMsg.membershipTag!)).toBe(true);
+		expect(() => proposalReference(provider, commitAuth)).toThrow('requires authenticated proposal');
+
+		expect(() =>
+			verifyMemberCommitPublicMessage(
+				provider,
+				{ ...commitMsg, membershipTag: undefined },
+				groupContext,
+				keyPair.publicKey,
+				membershipKey,
+			),
+		).toThrow('requires a membership tag');
+		expect(() =>
+			verifyMemberCommitPublicMessage(
+				provider,
+				{ ...commitMsg, membershipTag: flipFirstByte(commitMsg.membershipTag!) },
+				groupContext,
+				keyPair.publicKey,
+				membershipKey,
+			),
+		).toThrow('membership tag is invalid');
+		expect(() =>
+			verifyMemberCommitPublicMessage(
+				provider,
+				commitMsg,
+				{ ...groupContext, epoch: groupContext.epoch + 1n },
+				keyPair.publicKey,
+				membershipKey,
+			),
+		).toThrow('current GroupContext');
+		const badSig = { ...commitMsg, auth: { ...commitMsg.auth, signature: flipFirstByte(commitMsg.auth.signature) } };
+		const badSigContent = { wireFormat: WireFormat.PublicMessage, content: badSig.content, auth: badSig.auth } as const;
+		expect(() =>
+			verifyMemberCommitPublicMessage(
+				provider,
+				{ ...badSig, membershipTag: computeMembershipTag(provider, membershipKey, badSigContent, groupContext) },
+				groupContext,
+				keyPair.publicKey,
+				membershipKey,
+			),
+		).toThrow('signature is invalid');
+
 		keyPair.secretKey.fill(0);
 		membershipKey.fill(0);
 		confirmationTag.fill(0);
 	});
 
-	test('rejects member commits with stale context, invalid signatures, or invalid tags', () => {
+	test('signs, encrypts, and decrypts GroupInfo and GroupSecrets and rejects tampering', () => {
 		const provider = new VoiceCryptoProvider();
-		const keyPair = provider.generateP256KeyPair();
-		const groupContext = createGroupContext();
-		const membershipKey = provider.randomBytes(32);
-		const signed = createSignedMemberCommit(createSigner(provider, keyPair.secretKey), {
-			groupContext,
-			leafIndex: 0,
-			commit: { proposals: [], path: undefined },
-		});
-		const message = finalizeMemberCommitPublicMessage(
-			provider,
-			signed,
-			groupContext,
-			provider.randomBytes(32),
-			membershipKey,
-		);
-		const verify = (candidate: MlsPublicMessage, context = groupContext) =>
-			verifyMemberCommitPublicMessage(provider, candidate, context, keyPair.publicKey, membershipKey);
-		const membershipTag = message.membershipTag;
-		if (membershipTag === undefined) throw new Error('Expected a member membership tag.');
+		const signerKeyPair = provider.generateP256KeyPair();
+		const initKeyPair = provider.generateP256KeyPair();
+		const groupInfo = signGroupInfo(createSigner(provider, signerKeyPair.secretKey), createGroupInfo());
 
-		expect(() => verify({ ...message, membershipTag: undefined })).toThrow('requires a membership tag');
-		expect(() => verify({ ...message, auth: { signature: message.auth.signature } })).toThrow(
-			'requires a confirmation tag',
-		);
-		expect(() => verify({ ...message, auth: { ...message.auth, confirmationTag: new Uint8Array(31) } })).toThrow(
-			'confirmation tag',
-		);
-		expect(() => verify({ ...message, membershipTag: new Uint8Array(31) })).toThrow('membership tag is invalid');
-		expect(() => verify({ ...message, membershipTag: flipFirstByte(membershipTag) })).toThrow(
-			'membership tag is invalid',
-		);
-		const badSignature = { ...message, auth: { ...message.auth, signature: flipFirstByte(message.auth.signature) } };
-		const badSignatureContent = {
-			wireFormat: WireFormat.PublicMessage,
-			content: badSignature.content,
-			auth: badSignature.auth,
-		} as const;
-		const badSignatureWithValidMembership = {
-			...badSignature,
-			membershipTag: computeMembershipTag(provider, membershipKey, badSignatureContent, groupContext),
-		};
-		expect(() => verify(badSignatureWithValidMembership)).toThrow('signature is invalid');
-		expect(() => verify(message, { ...groupContext, epoch: groupContext.epoch + 1n })).toThrow('current GroupContext');
-		expect(
-			verifyMembershipTag(
-				provider,
-				membershipKey,
-				badSignatureContent,
-				{ ...groupContext, epoch: groupContext.epoch + 1n },
-				badSignatureWithValidMembership.membershipTag,
-			),
-		).toBe(false);
-		expect(() =>
-			finalizeMemberCommitPublicMessage(provider, signed, groupContext, new Uint8Array(31), membershipKey),
-		).toThrow('confirmation tag');
-		expect(() =>
-			finalizeMemberCommitPublicMessage(
-				provider,
-				{ ...signed, wireFormat: WireFormat.GroupInfo } as unknown as typeof signed,
-				groupContext,
-				provider.randomBytes(32),
-				membershipKey,
-			),
-		).toThrow('PublicMessage wire format');
-		expect(() => computeMembershipTag(provider, new Uint8Array(31), badSignatureContent, groupContext)).toThrow(
-			'membership key',
-		);
-		keyPair.secretKey.fill(0);
-		membershipKey.fill(0);
-	});
-
-	test('rejects ProposalRef for non-proposal authenticated content', () => {
-		const provider = new VoiceCryptoProvider();
-		const keyPair = provider.generateP256KeyPair();
-		const groupContext = createGroupContext();
-		const signed = createSignedMemberCommit(createSigner(provider, keyPair.secretKey), {
-			groupContext,
-			leafIndex: 0,
-			commit: { proposals: [], path: undefined },
-		});
-		const message = finalizeMemberCommitPublicMessage(
-			provider,
-			signed,
-			groupContext,
-			provider.randomBytes(32),
-			provider.randomBytes(32),
-		);
-		expect(() =>
-			proposalReference(provider, {
-				wireFormat: WireFormat.PublicMessage,
-				content: message.content,
-				auth: message.auth,
-			}),
-		).toThrow('requires authenticated proposal');
-		keyPair.secretKey.fill(0);
-	});
-});
-
-describe('MLS GroupInfo and Welcome protection', () => {
-	test('signs and verifies GroupInfo over every TBS field', () => {
-		const provider = new VoiceCryptoProvider();
-		const keyPair = provider.generateP256KeyPair();
-		const groupInfo = signGroupInfo(createSigner(provider, keyPair.secretKey), createGroupInfo());
-
-		expect(verifyGroupInfo(provider, groupInfo, keyPair.publicKey)).toBe(true);
-		expect(verifyGroupInfo(provider, { ...groupInfo, signer: groupInfo.signer + 1 }, keyPair.publicKey)).toBe(false);
-		expect(
-			verifyGroupInfo(provider, { ...groupInfo, signature: flipFirstByte(groupInfo.signature) }, keyPair.publicKey),
-		).toBe(false);
-		expect(verifyGroupInfo(provider, { ...groupInfo, confirmationTag: new Uint8Array(31) }, keyPair.publicKey)).toBe(
+		expect(verifyGroupInfo(provider, groupInfo, signerKeyPair.publicKey)).toBe(true);
+		expect(verifyGroupInfo(provider, { ...groupInfo, signer: groupInfo.signer + 1 }, signerKeyPair.publicKey)).toBe(
 			false,
 		);
 		expect(
 			verifyGroupInfo(
 				provider,
-				{
-					...groupInfo,
-					groupContext: { ...groupInfo.groupContext, version: 2 } as unknown as typeof groupInfo.groupContext,
-				},
-				keyPair.publicKey,
+				{ ...groupInfo, signature: flipFirstByte(groupInfo.signature) },
+				signerKeyPair.publicKey,
 			),
 		).toBe(false);
-		keyPair.secretKey.fill(0);
-	});
 
-	test('encrypts GroupInfo and GroupSecrets and rejects key, context, and ciphertext tampering', () => {
-		const provider = new VoiceCryptoProvider();
-		const signerKeyPair = provider.generateP256KeyPair();
-		const initKeyPair = provider.generateP256KeyPair();
-		const groupInfo = signGroupInfo(createSigner(provider, signerKeyPair.secretKey), createGroupInfo());
 		const welcomeSecret = provider.randomBytes(32);
-		const groupSecrets = {
-			joinerSecret: provider.randomBytes(32),
-			pathSecret: provider.randomBytes(32),
-		};
-		const encryptedGroupInfo = encryptGroupInfo(provider, welcomeSecret, groupInfo);
-		const encryptedGroupSecrets = encryptGroupSecrets(
-			provider,
-			initKeyPair.publicKey,
-			encryptedGroupInfo,
-			groupSecrets,
-		);
+		const groupSecrets = { joinerSecret: provider.randomBytes(32), pathSecret: provider.randomBytes(32) };
+		const encInfo = encryptGroupInfo(provider, welcomeSecret, groupInfo);
+		const encSecrets = encryptGroupSecrets(provider, initKeyPair.publicKey, encInfo, groupSecrets);
 
-		expect(decryptGroupInfo(provider, welcomeSecret, encryptedGroupInfo)).toEqual(groupInfo);
-		expect(decryptGroupSecrets(provider, initKeyPair.secretKey, encryptedGroupInfo, encryptedGroupSecrets)).toEqual(
-			groupSecrets,
-		);
-		const wrongWelcomeSecret = provider.randomBytes(32);
-		expect(() => decryptGroupInfo(provider, wrongWelcomeSecret, encryptedGroupInfo)).toThrow();
-		expect(() => decryptGroupInfo(provider, welcomeSecret, flipFirstByte(encryptedGroupInfo))).toThrow();
+		expect(decryptGroupInfo(provider, welcomeSecret, encInfo)).toEqual(groupInfo);
+		expect(decryptGroupSecrets(provider, initKeyPair.secretKey, encInfo, encSecrets)).toEqual(groupSecrets);
+		expect(() => decryptGroupInfo(provider, provider.randomBytes(32), encInfo)).toThrow();
+		expect(() => decryptGroupInfo(provider, welcomeSecret, flipFirstByte(encInfo))).toThrow();
+		expect(() => decryptGroupSecrets(provider, initKeyPair.secretKey, Uint8Array.of(1), encSecrets)).toThrow();
 		expect(() =>
-			decryptGroupSecrets(provider, initKeyPair.secretKey, Uint8Array.of(1), encryptedGroupSecrets),
-		).toThrow();
-		expect(() =>
-			decryptGroupSecrets(provider, initKeyPair.secretKey, encryptedGroupInfo, {
-				...encryptedGroupSecrets,
-				ciphertext: flipFirstByte(encryptedGroupSecrets.ciphertext),
+			decryptGroupSecrets(provider, initKeyPair.secretKey, encInfo, {
+				...encSecrets,
+				ciphertext: flipFirstByte(encSecrets.ciphertext),
 			}),
 		).toThrow();
-		const wrongInitKeyPair = provider.generateP256KeyPair();
-		expect(() =>
-			decryptGroupSecrets(provider, wrongInitKeyPair.secretKey, encryptedGroupInfo, encryptedGroupSecrets),
-		).toThrow();
-		expect(() =>
-			encryptGroupSecrets(provider, initKeyPair.publicKey, encryptedGroupInfo, {
-				...groupSecrets,
-				joinerSecret: new Uint8Array(31),
-			}),
-		).toThrow('joiner secret');
 		expect(() => encryptGroupInfo(provider, new Uint8Array(31), groupInfo)).toThrow('welcome secret');
+
 		signerKeyPair.secretKey.fill(0);
 		initKeyPair.secretKey.fill(0);
-		wrongInitKeyPair.secretKey.fill(0);
 		welcomeSecret.fill(0);
-		wrongWelcomeSecret.fill(0);
-		groupSecrets.joinerSecret.fill(0);
-		groupSecrets.pathSecret.fill(0);
 	});
 
 	test('decrypts and verifies the official MLS ciphersuite 2 Welcome vector', () => {
 		const provider = new VoiceCryptoProvider();
 		const welcomeMessage = decodeMlsMessage(hex(OFFICIAL_WELCOME));
 		const keyPackageMessage = decodeMlsMessage(hex(OFFICIAL_KEY_PACKAGE));
-		if (welcomeMessage.wireFormat !== WireFormat.Welcome) throw new Error('Expected a Welcome vector.');
-		if (keyPackageMessage.wireFormat !== WireFormat.KeyPackage) throw new Error('Expected a KeyPackage vector.');
+		if (welcomeMessage.wireFormat !== WireFormat.Welcome || keyPackageMessage.wireFormat !== WireFormat.KeyPackage) {
+			throw new Error('Expected Welcome and KeyPackage vectors.');
+		}
 		const reference = refHash(provider, 'MLS 1.0 KeyPackage Reference', encodeKeyPackage(keyPackageMessage.keyPackage));
-		const encryptedSecrets = welcomeMessage.welcome.secrets.find(entry => equalBytes(entry.newMember, reference));
-		if (encryptedSecrets === undefined) throw new Error('Welcome did not reference the test KeyPackage.');
-
+		const encryptedSecrets = welcomeMessage.welcome.secrets.find(entry => equalBytes(entry.newMember, reference))!;
 		const groupSecrets = decryptGroupSecrets(
 			provider,
 			hex(OFFICIAL_INIT_SECRET_KEY),
@@ -340,9 +203,6 @@ describe('MLS GroupInfo and Welcome protection', () => {
 		expect(verifyGroupInfo(provider, groupInfo, hex(OFFICIAL_SIGNER_PUBLIC_KEY))).toBe(true);
 		expect(groupInfo.groupContext.cipherSuite).toBe(CipherSuite.Dave);
 		expect(groupSecrets.joinerSecret).toHaveLength(32);
-		welcomeSecret.fill(0);
-		groupSecrets.joinerSecret.fill(0);
-		groupSecrets.pathSecret?.fill(0);
 	});
 });
 

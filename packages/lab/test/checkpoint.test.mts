@@ -345,46 +345,52 @@ test('exported Node test typechecks and executes with CJS and ESM projects', asy
 	} finally {
 		await session.dispose();
 	}
-	const file = resolve(process.cwd(), 'test/fixtures/generated-checkpoint.test.mts');
+	const cjsFile = resolve(process.cwd(), 'test/fixtures/generated-checkpoint-cjs.test.mts');
+	const esmFile = resolve(process.cwd(), 'test/fixtures/generated-checkpoint-esm.test.mts');
+	const files = [cjsFile, esmFile];
 	try {
-		for (const modulePath of [projectModule, resolve(process.cwd(), 'test/fixtures/project.mjs')]) {
-			await writeFile(file, exportTest(checkpoint, { format: 'node', projectModule: modulePath }));
-			try {
-				execFileSync(
-					'./node_modules/.bin/tsc',
-					[
-						'--ignoreConfig',
-						'--noEmit',
-						'--module',
-						'NodeNext',
-						'--moduleResolution',
-						'NodeNext',
-						'--target',
-						'ESNext',
-						'--types',
-						'node',
-						'--skipLibCheck',
-						file,
-					],
-					{
-						cwd: process.cwd(),
-						timeout: 30000,
-					},
-				);
-			} catch (error) {
-				throw new Error(error && typeof error === 'object' && 'stdout' in error ? String(error.stdout) : String(error));
-			}
-			const output = execFileSync(process.execPath, ['--test', file], {
-				cwd: process.cwd(),
-				encoding: 'utf8',
-				timeout: 30000,
-			});
-			expect(output).toContain('pass 1');
+		await Promise.all([
+			writeFile(cjsFile, exportTest(checkpoint, { format: 'node', projectModule })),
+			writeFile(
+				esmFile,
+				exportTest(checkpoint, { format: 'node', projectModule: resolve(process.cwd(), 'test/fixtures/project.mjs') }),
+			),
+		]);
+		try {
+			execFileSync(
+				'./node_modules/.bin/tsc',
+				[
+					'--ignoreConfig',
+					'--noEmit',
+					'--module',
+					'NodeNext',
+					'--moduleResolution',
+					'NodeNext',
+					'--target',
+					'ESNext',
+					'--types',
+					'node',
+					'--skipLibCheck',
+					...files,
+				],
+				{
+					cwd: process.cwd(),
+					timeout: 30000,
+				},
+			);
+		} catch (error) {
+			throw new Error(error && typeof error === 'object' && 'stdout' in error ? String(error.stdout) : String(error));
 		}
+		const output = execFileSync(process.execPath, ['--test', ...files], {
+			cwd: process.cwd(),
+			encoding: 'utf8',
+			timeout: 30000,
+		});
+		expect(output).toContain('pass 2');
 	} finally {
-		await unlink(file);
+		await Promise.all(files.map(file => unlink(file).catch(() => undefined)));
 	}
 	const empty = { ...checkpoint, actions: [], outcomes: [], arrival: [] };
 	expect(exportTest(empty, { format: 'node' })).toContain('Checkpoint has no explicit expectations');
 	expect(() => validateCheckpoint({ ...checkpoint, protocolVersion: PROTOCOL_VERSION + 1 })).toThrow('protocolVersion');
-});
+}, 30_000);

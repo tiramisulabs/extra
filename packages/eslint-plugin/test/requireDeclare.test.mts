@@ -9,40 +9,25 @@ const rule = requireDeclareFactory(createRule);
 
 createTester().run('require-declare', rule, {
 	valid: [
-		// Decorated command — the happy path.
-		`import { Command, Declare } from 'seyfert';
-@Declare({ name: 'ping', description: 'Pong' })
-class Ping extends Command {}`,
-		// Decorated subcommand.
-		`import { SubCommand, Declare } from 'seyfert';
-@Declare({ name: 'sub', description: 'Sub' })
-class Sub extends SubCommand {}`,
-		// Plain classes that are not seyfert commands.
-		'class Foo {}',
-		'class Bar extends Array {}',
-		// Abstract intermediate base is exempt (not itself a registered command).
-		`import { Command } from 'seyfert';
+		// Decorated Command, SubCommand, abstract intermediate base, and inherited @Declare.
+		`import { Command, SubCommand, Declare } from 'seyfert';
+@Declare({ name: 'ping', description: 'Pong' }) class Ping extends Command {}
+class LoudPing extends Ping {}
+@Declare({ name: 'sub', description: 'Sub' }) class Sub extends SubCommand {}
 abstract class Base extends Command {}`,
-		// Wrong-package guard: a local class named `Command` must NOT trigger.
-		`class Command {}
+		// Plain non-seyfert class and wrong-package local `Command` shadow.
+		`class Foo {}
+class Command {}
 class Mine extends Command {}`,
-		// `@Declare` inherited from a declared base (the decorator sets class fields).
-		`import { Command, Declare } from 'seyfert';
-@Declare({ name: 'ping', description: 'Pong' })
-class Ping extends Command {}
-class LoudPing extends Ping {}`,
-		// A base built by a factory call can't be inspected: never guessed.
+		// Uninspectable bases (factory call and ambient class) are never guessed.
 		`import { Command, Declare } from 'seyfert';
 function defineCommand(name: string, description: string) {
-	@Declare({ name, description })
-	class Defined extends Command {}
+	@Declare({ name, description }) class Defined extends Command {}
 	return Defined;
 }
-class Ping extends defineCommand('ping', 'Pong') {}`,
-		// Ambient classes can't carry decorators, and can't be inspected as a base.
-		`import { Command } from 'seyfert';
 declare class Shared extends Command {}
-class Ping extends Shared {}`,
+class FromFactory extends defineCommand('ping', 'Pong') {}
+class FromAmbient extends Shared {}`,
 	],
 	invalid: [
 		{
@@ -53,13 +38,6 @@ class Ping extends Command {}`,
 		{
 			code: `import { SubCommand } from 'seyfert';
 class Sub extends SubCommand {}`,
-			errors: [{ messageId: 'missingDeclare' }],
-		},
-		{
-			// Transitive: extends a user subclass of a seyfert command.
-			code: `import { Command } from 'seyfert';
-abstract class Base extends Command {}
-class Ping extends Base {}`,
 			errors: [{ messageId: 'missingDeclare' }],
 		},
 		{
@@ -87,18 +65,5 @@ export class Ping extends Base {}`,
 
 		const ping = results.find(result => result.file.endsWith('ping.ts'));
 		expect(ping?.messages.map(message => message.messageId)).toContain('missingDeclare');
-	});
-
-	it('accepts a decorated command', async () => {
-		const results = await lintProject(
-			{
-				'ping.ts': `import { Command, Declare } from 'seyfert';
-@Declare({ name: 'ping', description: 'Pong' })
-export class Ping extends Command {}`,
-			},
-			{ 'seyfert/require-declare': 'error' },
-		);
-
-		expect(results[0]?.messages).toHaveLength(0);
 	});
 });

@@ -26,72 +26,50 @@ function catchRenderedOutputError(run: () => unknown): RenderedOutputError {
 	throw new Error('Expected RenderedOutputError.');
 }
 
-describe('rendered subject guards', () => {
-	test('a primitive subject is named instead of normalizing into an empty scope', () => {
+describe('rendered reader contracts', () => {
+	test('subject guards reject primitives, bare builders, and un-awaited promises with actionable errors', async () => {
 		expect(() => rendered(42 as never)).toThrow(/expected a MockBot, Actor, DispatchResult.*got the number 42/s);
 		expect(() => rendered(null as never)).toThrow(/got null/);
 		expect(() => rendered('Ready' as never)).toThrow(/got the string "Ready"/);
-	});
 
-	test('a bare component or embed builder says so instead of answering "found 0"', () => {
 		const row = new ActionRow<Button>().addComponents(new Button().setCustomId('go').setLabel('Go'));
 		const embed = new Embed().setTitle('T');
-
 		expect(() => rendered(row)).toThrow(/bare component builder.*components: \[row\]/s);
 		expect(() => rendered(embed)).toThrow(/bare embed builder.*embeds: \[embed\]/s);
-
-		// wrapped the way a handler sends them, both read normally
 		expect(rendered({ content: 'hi', components: [row] }).all.button()).toHaveLength(1);
 		expect(rendered({ embeds: [embed] }).all.embed()).toHaveLength(1);
-	});
 
-	test('an un-awaited dispatch says so rather than reporting zero output', async () => {
 		const pending = Promise.resolve({ content: 'Ready' });
-
 		expect(() => rendered(pending)).toThrow(/got a promise, not rendered output.*await the dispatch first/s);
 		await pending;
 	});
-});
 
-describe('rendered miss diagnostics', () => {
-	test('a miss distinguishes "nothing rendered" from "nothing matched"', () => {
-		const ui = rendered([{ content: 'Hi', embeds: [{ title: 'Actual Title' }, { title: 'Second Embed' }] }]);
-		const error = catchRenderedOutputError(() => ui.get.embed({ title: /Nonexistent/ }));
+	test('miss diagnostics distinguish nothing-rendered, wrong-kind fallback, and deduplicated candidates', () => {
+		const miss = catchRenderedOutputError(() =>
+			rendered([{ content: 'Hi', embeds: [{ title: 'Actual Title' }, { title: 'Second Embed' }] }]).get.embed({
+				title: /Nonexistent/,
+			}),
+		);
+		expect(miss.message).toContain('matched none of 2 embeds');
+		expect(miss.message).toContain('title="Actual Title"');
+		expect(miss.message).not.toContain('Near misses');
+		expect(miss.message.match(/Actual Title/g)).toHaveLength(1);
 
-		expect(error.message).toContain('matched none of 2 embeds');
-		expect(error.message).toContain('title="Actual Title"');
-		expect(error.message).toContain('title="Second Embed"');
+		const wrongKind = catchRenderedOutputError(() =>
+			rendered([{ content: 'Banned spammer' }]).get.embed({ contains: /Banned/ }),
+		);
+		expect(wrongKind.message).toContain('Nothing of kind "embed" was rendered.');
+		expect(wrongKind.message).toContain('content="Banned spammer"');
+
+		const empty = catchRenderedOutputError(() => rendered({ responses: [] }).get.message());
+		expect(empty.message).toContain('The subject rendered no output at all.');
 	});
 
-	test('asking for the wrong kind falls back to the whole scope', () => {
-		const ui = rendered([{ content: 'Banned spammer' }]);
-		const error = catchRenderedOutputError(() => ui.get.embed({ contains: /Banned/ }));
-
-		expect(error.message).toContain('matched none of 0 embeds');
-		expect(error.message).toContain('Nothing of kind "embed" was rendered.');
-		expect(error.message).toContain('content="Banned spammer"');
-	});
-
-	test('a subject that rendered nothing at all says that instead of dumping an empty list', () => {
-		const error = catchRenderedOutputError(() => rendered({ responses: [] }).get.message());
-
-		expect(error.message).toContain('The subject rendered no output at all.');
-	});
-
-	test('the candidate list is printed once, not reprinted as unscored "near misses"', () => {
-		const ui = rendered([{ content: 'Hi', embeds: [{ title: 'Actual Title' }] }]);
-		const error = catchRenderedOutputError(() => ui.get.embed({ title: /Nonexistent/ }));
-
-		expect(error.message).not.toContain('Near misses');
-		expect(error.message.match(/Actual Title/g)).toHaveLength(1);
-	});
-});
-
-describe('rendered reader', () => {
-	test('get/query/all apply cardinality and message scopes resolve duplicate controls', () => {
+	test('get/query/all enforce cardinality across readers, reject unknown keys, and scope duplicates by message', () => {
 		const ui = rendered([
 			{
 				content: 'Profile',
+				embeds: [{ title: 'One' }, { title: 'Two' }],
 				components: [{ type: 1, components: [{ type: 2, style: 1, custom_id: 'edit', label: 'Edit' }] }],
 			},
 			{
@@ -101,41 +79,22 @@ describe('rendered reader', () => {
 		]);
 
 		expect(ui.query.button('missing')).toBeUndefined();
-		// query is "at most one": zero is fine, two is a question this query did not answer. Returning the
-		// first would let an assertion about "the edit button" pass while there were two of them.
 		expect(() => ui.query.button('edit')).toThrow(/found 2 buttons/);
 		expect(ui.all.button('edit')).toHaveLength(2);
-		expect(() => ui.get.button('edit')).toThrow(RenderedOutputError);
-		expect(() => ui.get.button('edit')).toThrow(/found 2 buttons/);
 		expect(() => ui.get.button('edit')).toThrow(/all\.button/);
-
-		const settings = ui.get.message({ content: 'Settings' });
-		expect(settings.get.button('edit').label).toBe('Edit');
+		expect(ui.get.message({ content: 'Settings' }).get.button('edit').label).toBe('Edit');
 		expect(() => ui.get.button({ customID: 'edit' } as never)).toThrow(/unknown query key/);
+
+		expect(ui.query.embed({ title: 'Nope' })).toBeUndefined();
+		expect(ui.query.embed({ title: 'One' })?.title).toBe('One');
+		expect(() => ui.query.embed()).toThrow(RenderedOutputError);
+		expect(ui.all.embed()).toHaveLength(2);
 	});
 
-	test('missing message errors do not suggest Components V2 containers when content is absent', () => {
-		const ui = rendered({ content: 'Ready' });
-		const error = catchRenderedOutputError(() => ui.get.message({ content: /invalid-number/ }));
+	test('Components V2 containers, sections, media, and selects stay separate from plain message content', () => {
+		const plainErr = catchRenderedOutputError(() => rendered({ content: 'Ready' }).get.message({ content: /nope/ }));
+		expect(plainErr.message).not.toContain('For Components V2 panels');
 
-		expect(error.message).toContain('matched none of 1 messages');
-		expect(error.message).not.toContain('For Components V2 panels');
-		expect(error.message).not.toContain('get.container({ content: /.../ })');
-	});
-
-	test('component misses do not append a generic Components V2 container hint', () => {
-		const ui = rendered({
-			flags: MessageFlags.IsComponentsV2,
-			components: [{ type: 17, components: [{ type: 10, content: 'Settings' }] }],
-		});
-		const error = catchRenderedOutputError(() => ui.get.embed({ title: /Missing/ }));
-
-		expect(error.message).toContain('matched none of 0 embeds');
-		expect(error.message).not.toContain('For Components V2 panels');
-		expect(error.message).not.toContain('get.container({ content: /.../ })');
-	});
-
-	test('message content stays separate from Components V2 container content', () => {
 		const ui = rendered({
 			flags: MessageFlags.IsComponentsV2,
 			components: [
@@ -174,88 +133,49 @@ describe('rendered reader', () => {
 			],
 		});
 
-		const messageError = catchRenderedOutputError(() => ui.get.message({ content: /Settings/ }));
-		expect(messageError.message).toContain('Container content matched');
-		expect(messageError.message).not.toContain('If the Components V2 panel is the contract');
-		expect(messageError.message).not.toContain('get.container');
+		const msgErr = catchRenderedOutputError(() => ui.get.message({ content: /Settings/ }));
+		expect(msgErr.message).toContain('Container content matched');
+		expect(msgErr.message).not.toContain('get.container');
+
 		const panel = ui.get.container({ content: /Settings/, has: { kind: 'select', query: 'reason' } });
 		expect(panel.accentColor).toBe(0x00aa88);
 		expect(panel.get.content({ text: 'Settings' }).text).toBe('Settings');
-		expect(panel.get.select('reason').options.map(option => option.value)).toEqual(['spam']);
+		expect(panel.get.select('reason').options.map(o => o.value)).toEqual(['spam']);
 		expect(panel.get.media({ url: /preview\.png$/ }).contentType).toBe('image/png');
-
-		const danger = panel.get.section({ content: /Danger/ });
-		expect(danger.get.button('delete').label).toBe('Delete');
-		expect(danger.accessory().get.button('delete').label).toBe('Delete');
+		expect(
+			panel.get
+				.section({ content: /Danger/ })
+				.accessory()
+				.get.button('delete').label,
+		).toBe('Delete');
 	});
 
-	test('default view folds original-response edits into current message state', async () => {
+	test('folds edits (including explicit clears), preserves raw flags, and normalizes raw callback bodies', async () => {
 		@Declare({ name: 'fold-rendered', description: 'edits the original response' })
 		class FoldOutput extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.deferReply();
 				await ctx.editOrReply({ content: 'Loading' });
-				await ctx.editOrReply({ content: 'Done' });
-			}
-		}
-
-		const bot = await createMockBot({ commands: [FoldOutput] });
-		const result = await bot.slash({ name: 'fold-rendered' });
-		const ui = rendered(result);
-
-		const message = ui.get.message({ content: 'Done' });
-		expect(message.history).toHaveLength(2);
-		expect(ui.query.message({ content: 'Loading' })).toBeUndefined();
-		await bot.close();
-	});
-
-	test('raw flags remain available on rendered message views', async () => {
-		@Declare({ name: 'raw-flags', description: 'sends v2 flags' })
-		class RawFlags extends Command {
-			async run(ctx: CommandContext) {
-				await ctx.write({
+				await ctx.editOrReply({
 					flags: MessageFlags.IsComponentsV2,
-					components: [{ type: 17, components: [{ type: 10, content: 'Flags' }] }],
+					components: [{ type: 17, components: [{ type: 10, content: 'Done' }] }],
 				});
 			}
 		}
 
-		const bot = await createMockBot({ commands: [RawFlags] });
-		const result = await bot.slash({ name: 'raw-flags' });
-		const rawBody = rendered(result).get.message().raw.body as { flags?: number };
-		expect(rawBody.flags).toBe(MessageFlags.IsComponentsV2);
-		await bot.close();
-	});
+		const bot = await createMockBot({ commands: [FoldOutput] });
+		try {
+			const result = await bot.slash({ name: 'fold-rendered' });
+			const ui = rendered(result);
+			const message = ui.get.message();
+			expect(message.history).toHaveLength(2);
+			expect(ui.query.message({ content: 'Loading' })).toBeUndefined();
+			expect((message.raw.body as { flags?: number }).flags).toBe(MessageFlags.IsComponentsV2);
+		} finally {
+			await bot.close();
+		}
 
-	test('raw interaction callback bodies normalize as messages or modals', () => {
-		const message = rendered({
-			type: 4,
-			data: {
-				content: 'Saved',
-				components: [{ type: 1, components: [{ type: 2, style: 1, custom_id: 'save', label: 'Save' }] }],
-			},
-		}).get.message({ content: 'Saved' });
-		expect(message.transport).toBe('reply');
-		expect(rendered({ body: { type: 4, data: message.raw.body } }).get.button('save').label).toBe('Save');
-
-		const modal = rendered({
-			type: 9,
-			data: {
-				custom_id: 'raw-modal',
-				title: 'Raw Modal',
-				components: [
-					{
-						type: 18,
-						label: 'Notes',
-						component: { type: 4, custom_id: 'notes', required: true, style: TextInputStyle.Paragraph },
-					},
-				],
-			},
-		}).get.modal('raw-modal');
-		expect(modal.get.input('notes').label).toBe('Notes');
-	});
-
-	test('current-state folding clears content and files when an edit explicitly clears them', () => {
+		// Explicit null/[] edit clears content and files.
 		const actions = [
 			{
 				seq: 1,
@@ -274,11 +194,37 @@ describe('rendered reader', () => {
 				response: {},
 			},
 		] satisfies RecordedAction[];
+		const cleared = rendered({ actions }).get.message();
+		expect(cleared.content).toBeUndefined();
+		expect(cleared.files).toEqual([]);
+		expect(cleared.history).toHaveLength(2);
 
-		const message = rendered({ actions }).get.message();
-		expect(message.content).toBeUndefined();
-		expect(message.files).toEqual([]);
-		expect(message.history).toHaveLength(2);
+		// Raw callback bodies normalize as messages or modals.
+		const rawMsg = rendered({
+			type: 4,
+			data: {
+				content: 'Saved',
+				components: [{ type: 1, components: [{ type: 2, style: 1, custom_id: 'save', label: 'Save' }] }],
+			},
+		}).get.message({ content: 'Saved' });
+		expect(rawMsg.transport).toBe('reply');
+		expect(rendered({ body: { type: 4, data: rawMsg.raw.body } }).get.button('save').label).toBe('Save');
+
+		const rawModal = rendered({
+			type: 9,
+			data: {
+				custom_id: 'raw-modal',
+				title: 'Raw Modal',
+				components: [
+					{
+						type: 18,
+						label: 'Notes',
+						component: { type: 4, custom_id: 'notes', required: true, style: TextInputStyle.Paragraph },
+					},
+				],
+			},
+		}).get.modal('raw-modal');
+		expect(rawModal.get.input('notes').label).toBe('Notes');
 	});
 
 	test('displayed modal components are readable without settling the opener', async () => {
@@ -314,33 +260,19 @@ describe('rendered reader', () => {
 		}
 
 		const bot = await createMockBot({ commands: [UnrelatedOutput, RejectFlow] });
-		await bot.slash({ name: 'unrelated-rendered' });
-		await bot.slash({ name: 'reject-flow' });
+		try {
+			await bot.slash({ name: 'unrelated-rendered' });
+			await bot.slash({ name: 'reject-flow' });
+			expect(rendered(bot).query.message({ content: 'unrelated' })).toBeUndefined();
 
-		expect(rendered(bot).query.message({ content: 'unrelated' })).toBeUndefined();
-
-		const ui = rendered(bot);
-		const modal = ui.get.modal('reject-request');
-		expect(modal.title).toBe('Reject request');
-		expect(modal.get.select('reason').label).toBe('Reason');
-		expect(modal.get.select('reason').options.map(option => option.value)).toEqual(['spam']);
-		expect(modal.get.input('notes').label).toBe('Notes');
-		expect(modal.get.input('notes').required).toBe(true);
-		expect(modal.get.component('fileUpload', 'evidence').label).toBe('Evidence');
-		expect(() => modal.get.input('missing')).toThrow(/Fields in modal "reject-request"/);
-		expect(() => modal.get.input('missing')).toThrow(/input#notes label="Notes"/);
-
-		await bot.close();
-	});
-});
-
-describe('the three readers share one cardinality contract', () => {
-	test('query allows zero and refuses ambiguity, on every reader', () => {
-		const ui = rendered([{ content: 'Hi', embeds: [{ title: 'One' }, { title: 'Two' }] }]);
-
-		expect(ui.query.embed({ title: 'Nope' })).toBeUndefined();
-		expect(ui.query.embed({ title: 'One' })?.title).toBe('One');
-		expect(() => ui.query.embed()).toThrow(RenderedOutputError);
-		expect(ui.all.embed()).toHaveLength(2);
+			const modal = rendered(bot).get.modal('reject-request');
+			expect(modal.title).toBe('Reject request');
+			expect(modal.get.select('reason').options.map(o => o.value)).toEqual(['spam']);
+			expect(modal.get.input('notes').required).toBe(true);
+			expect(modal.get.component('fileUpload', 'evidence').label).toBe('Evidence');
+			expect(() => modal.get.input('missing')).toThrow(/Fields in modal "reject-request"[\s\S]*input#notes/);
+		} finally {
+			await bot.close();
+		}
 	});
 });

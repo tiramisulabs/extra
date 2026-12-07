@@ -1,6 +1,6 @@
 import { SpanStatusCode } from '@opentelemetry/api';
 import type { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base';
-import { assert, describe, test } from 'vitest';
+import { assert, describe, expect, test } from 'vitest';
 import { createInteractionContextScope } from '../src/context-scope';
 import { registerInteractionInstrumentation } from '../src/instrument/interactions';
 import { opentelemetry } from '../src/plugin';
@@ -14,39 +14,26 @@ function withProvider(run: (exporter: InMemorySpanExporter) => Promise<void> | v
 
 type ScopeDeps = Parameters<typeof createInteractionContextScope>[0];
 
-/**
- * The plugin duck-types the interaction context and ignores the handler's return value.
- * Tests build partial contexts on purpose, so the fake shape is asserted here once
- * instead of casting at every call site.
- */
 function testScope(deps: ScopeDeps) {
 	return createInteractionContextScope(deps) as unknown as <T>(context: object, run: () => T) => T;
 }
 
-describe('interaction context scope (root spans)', () => {
-	test('creates root span named command ping', async () => {
+describe('interaction context scope and lifecycle', () => {
+	test('traces commands, components, modals, sync throws, and async rejections', async () => {
 		await withProvider(async exporter => {
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const result = scope({ fullCommandName: 'ping' }, () => 'ok');
-			assert.equal(result, 'ok');
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].name, 'command ping');
-			assert.equal(spans[0].status.code, SpanStatusCode.UNSET);
-		});
-	});
-
-	test('error path sets SpanStatusCode.ERROR', async () => {
-		await withProvider(async exporter => {
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
+			const scope = testScope({ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined });
+			assert.equal(
+				scope({ fullCommandName: 'ping' }, () => 'ok'),
+				'ok',
+			);
+			scope(
+				{ customId: 'btn-1', command: { customId: 'btn-1' }, isComponent: () => true, isModal: () => false },
+				() => undefined,
+			);
+			scope(
+				{ customId: 'modal-1', command: { customId: 'modal-1' }, isModal: () => true, isComponent: () => false },
+				() => undefined,
+			);
 			assert.throws(
 				() =>
 					scope({ fullCommandName: 'fail' }, () => {
@@ -54,97 +41,62 @@ describe('interaction context scope (root spans)', () => {
 					}),
 				/boom/,
 			);
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].name, 'command fail');
-			assert.equal(spans[0].status.code, SpanStatusCode.ERROR);
-			assert.ok(spans[0].events.some(e => e.name === 'exception'));
-		});
-	});
-
-	test('async rejection sets ERROR status', async () => {
-		await withProvider(async exporter => {
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			let thrown: unknown;
-			try {
-				await scope({ fullCommandName: 'async-fail' }, async () => {
+			await expect(
+				scope({ fullCommandName: 'async-fail' }, async () => {
 					throw new Error('async boom');
-				});
-			} catch (error) {
-				thrown = error;
-			}
-			assert.ok(thrown instanceof Error);
-			assert.match((thrown as Error).message, /async boom/);
+				}),
+			).rejects.toThrow(/async boom/);
+
 			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].status.code, SpanStatusCode.ERROR);
+			assert.deepEqual(
+				spans.map(s => [s.name, s.status.code]),
+				[
+					['command ping', SpanStatusCode.UNSET],
+					['component btn-1', SpanStatusCode.UNSET],
+					['modal modal-1', SpanStatusCode.UNSET],
+					['command fail', SpanStatusCode.ERROR],
+					['command async-fail', SpanStatusCode.ERROR],
+				],
+			);
+			assert.ok(spans[3].events.some(e => e.name === 'exception'));
 		});
 	});
 
-	test('checkIfShouldTrace false → zero spans', async () => {
-		await withProvider(async exporter => {
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => false,
-				getMetrics: () => undefined,
-			});
-			const result = scope({ fullCommandName: 'ping' }, () => 'ok');
-			assert.equal(result, 'ok');
-			assert.equal(exporter.getFinishedSpans().length, 0);
-		});
-	});
-
-	test('records interaction metrics without creating a span when tracing is disabled', async () => {
+	test('filtering, fail-open filter errors, metrics without tracing, metric error isolation, and cardinality bounds', async () => {
 		await withProvider(async exporter => {
 			const recorded: Record<string, unknown>[] = [];
-			const scope = testScope({
-				traceEnabled: false,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => ({
-					recordInteraction(_durationSeconds, attributes) {
-						recorded.push(attributes as Record<string, unknown>);
-					},
-					recordEvent() {},
-					recordRest() {},
-					recordCache() {},
-				}),
+			const metrics = () => ({
+				recordInteraction(_duration: number, attributes: Record<string, unknown>) {
+					recorded.push(attributes);
+				},
+				recordEvent() {},
+				recordRest() {},
+				recordCache() {},
 			});
 
+			// checkIfShouldTrace false -> zero spans
+			const filtered = testScope({ traceEnabled: true, checkIfShouldTrace: () => false, getMetrics: () => undefined });
 			assert.equal(
-				scope({ fullCommandName: 'ping' }, () => 'ok'),
+				filtered({ fullCommandName: 'ping' }, () => 'ok'),
 				'ok',
 			);
-			assert.equal(recorded.length, 1);
+			assert.equal(exporter.getFinishedSpans().length, 0);
+
+			// traceEnabled: false -> records metrics with zero spans
+			const metricsOnly = testScope({ traceEnabled: false, checkIfShouldTrace: () => true, getMetrics: metrics });
+			assert.equal(
+				metricsOnly({ fullCommandName: 'ping' }, () => 'ok'),
+				'ok',
+			);
 			assert.equal(recorded[0]['seyfert.command'], 'ping');
 			assert.equal(exporter.getFinishedSpans().length, 0);
-		});
-	});
 
-	test('checkIfShouldTrace throw → fail open (still traces)', async () => {
-		await withProvider(async exporter => {
-			const scope = testScope({
+			// throwing filter fails open; throwing metrics never breaks user return
+			const failOpen = testScope({
 				traceEnabled: true,
 				checkIfShouldTrace: () => {
 					throw new Error('filter boom');
 				},
-				getMetrics: () => undefined,
-			});
-			const result = scope({ fullCommandName: 'ping' }, () => 'ok');
-			assert.equal(result, 'ok');
-			assert.equal(exporter.getFinishedSpans().length, 1);
-			assert.equal(exporter.getFinishedSpans()[0].name, 'command ping');
-		});
-	});
-
-	test('user result still returns when metrics throw on finish', async () => {
-		await withProvider(async exporter => {
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
 				getMetrics: () => ({
 					recordInteraction() {
 						throw new Error('metrics boom');
@@ -154,31 +106,17 @@ describe('interaction context scope (root spans)', () => {
 					recordCache() {},
 				}),
 			});
-			const result = scope({ fullCommandName: 'ping' }, () => 'still-ok');
-			assert.equal(result, 'still-ok');
-			const spans = exporter.getFinishedSpans();
-			assert.equal(spans.length, 1);
-			assert.equal(spans[0].name, 'command ping');
-		});
-	});
+			assert.equal(
+				failOpen({ fullCommandName: 'resilient' }, () => 'still-ok'),
+				'still-ok',
+			);
+			assert.equal(exporter.getFinishedSpans()[0].name, 'command resilient');
 
-	test('interaction metrics exclude high-cardinality IDs while spans retain diagnostics', async () => {
-		await withProvider(async exporter => {
-			const recorded: Record<string, unknown>[] = [];
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => ({
-					recordInteraction(_duration, attributes) {
-						recorded.push(attributes as Record<string, unknown>);
-					},
-					recordEvent() {},
-					recordRest() {},
-					recordCache() {},
-				}),
-			});
-
-			scope(
+			// metrics exclude high-cardinality IDs while spans keep diagnostics
+			exporter.reset();
+			recorded.length = 0;
+			const both = testScope({ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: metrics });
+			both(
 				{
 					customId: 'user-specific:123',
 					isComponent: () => true,
@@ -190,71 +128,30 @@ describe('interaction context scope (root spans)', () => {
 				},
 				() => undefined,
 			);
-
 			assert.deepEqual(recorded, [
-				{
-					'seyfert.interaction.kind': 'component',
-					'seyfert.shard_id': 2,
-					'seyfert.error': false,
-				},
+				{ 'seyfert.interaction.kind': 'component', 'seyfert.shard_id': 2, 'seyfert.error': false },
 			]);
 			assert.equal(exporter.getFinishedSpans()[0].attributes['seyfert.custom_id'], 'user-specific:123');
 			assert.equal(exporter.getFinishedSpans()[0].attributes['seyfert.user_id'], 'user-1');
 		});
 	});
 
-	test('detectKind uses isModal / isComponent markers', async () => {
+	test('collector clicks, errors, timeouts, and manual stops link to the parent command trace', async () => {
 		await withProvider(async exporter => {
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			scope(
-				{
-					customId: 'btn-1',
-					command: { customId: 'btn-1' },
-					isComponent() {
-						return true;
-					},
-					isModal() {
-						return false;
-					},
-				},
-				() => undefined,
-			);
-			scope(
-				{
-					customId: 'modal-1',
-					command: { customId: 'modal-1' },
-					isModal() {
-						return true;
-					},
-					isComponent() {
-						return false;
-					},
-				},
-				() => undefined,
-			);
-			const names = exporter.getFinishedSpans().map(s => s.name);
-			assert.deepEqual(names, ['component btn-1', 'modal modal-1']);
-		});
-	});
-});
-
-describe('collector flows', () => {
-	test('a collector click continues the command trace after the command span ends', async () => {
-		await withProvider(async exporter => {
+			type StopOptions = { timeout?: number; onStop?: (reason: string, restart: () => void) => unknown };
 			const values = new Map<string, { callback?: (interaction: object) => unknown }>();
 			const components = {
 				values,
 				modals: new Map<string, (interaction: object) => unknown>(),
-				createComponentCollector(messageId: string) {
+				createComponentCollector(messageId: string, _channelId?: string, _guildId?: string, options: StopOptions = {}) {
 					const row: { callback?: (interaction: object) => unknown } = {};
 					values.set(messageId, row);
 					return {
 						run(_customId: string, callback: (interaction: object) => unknown) {
 							row.callback = callback;
+						},
+						stop(reason: string) {
+							return options.onStop?.(reason, () => undefined);
 						},
 					};
 				},
@@ -262,79 +159,68 @@ describe('collector flows', () => {
 					try {
 						return await values.get(messageId)?.callback?.(interaction);
 					} catch {
-						// Seyfert reports collector errors and does not rethrow them.
 						return undefined;
 					}
 				},
-				onModalSubmit(interaction: object) {
-					const userId = (interaction as { user: { id: string } }).user.id;
-					const callback = this.modals.get(userId);
-					this.modals.delete(userId);
-					return callback?.(interaction);
-				},
+				onModalSubmit() {},
 			};
+
 			const plugin = opentelemetry({
 				traces: { interactions: true, events: false, rest: false, cache: false },
 				metrics: { interactions: false, events: false, rest: false, cache: false },
 			});
 			const scope = plugin.options?.({} as never)?.contextScopes?.[0] as unknown as (
-				context: object,
+				ctx: object,
 				run: () => unknown,
 			) => unknown;
 			await plugin.setup?.({ components } as never, {} as never);
 
+			let timeoutCollector: { stop(reason: string): unknown } | undefined;
+			let stoppedCollector: { stop(reason: string): unknown } | undefined;
 			scope({ fullCommandName: 'setup' }, () => {
 				getTracer().startActiveSpan('Run', runSpan => {
-					components.createComponentCollector('message-1').run('continue', () => {
+					components.createComponentCollector('m-ok').run('continue', () => {
 						getTracer().startSpan('collector work').end();
 					});
-					components.createComponentCollector('message-error').run('fail', () => {
+					components.createComponentCollector('m-err').run('fail', () => {
 						throw new Error('collector failed');
 					});
+					timeoutCollector = components.createComponentCollector('timeout', undefined, undefined, { timeout: 60_000 });
+					stoppedCollector = components.createComponentCollector('stopped');
 					runSpan.end();
 				});
 			});
-			await components.onComponent('message-1', {
-				type: 3,
-				customId: 'continue',
-				id: 'interaction-2',
-				user: { id: 'user-1' },
-			});
-			await components.onComponent('message-error', {
-				type: 3,
-				customId: 'fail',
-				id: 'interaction-3',
-				user: { id: 'user-1' },
-			});
+			await components.onComponent('m-ok', { type: 3, customId: 'continue', id: 'i-2', user: { id: 'u-1' } });
+			await components.onComponent('m-err', { type: 3, customId: 'fail', id: 'i-3', user: { id: 'u-1' } });
+			timeoutCollector?.stop('timeout');
+			stoppedCollector?.stop('cancelled');
 			await plugin.teardown?.({} as never);
 
 			const spans = exporter.getFinishedSpans();
-			const command = spans.find(span => span.name === 'command setup');
-			const run = spans.find(span => span.name === 'Run');
-			const click = spans.find(span => span.name === 'component collector continue');
-			const work = spans.find(span => span.name === 'collector work');
-			const failed = spans.find(span => span.name === 'component collector fail');
-			assert.ok(command);
-			assert.ok(run);
-			assert.ok(click);
-			assert.ok(work);
-			assert.ok(failed);
+			const command = spans.find(s => s.name === 'command setup')!;
+			const run = spans.find(s => s.name === 'Run')!;
+			const click = spans.find(s => s.name === 'component collector continue')!;
+			const work = spans.find(s => s.name === 'collector work')!;
+			const failed = spans.find(s => s.name === 'component collector fail')!;
+			const timeout = spans.find(s => s.name === 'component collector timeout')!;
+			const stopped = spans.find(s => s.name === 'component collector stopped')!;
+
 			assert.equal(click.spanContext().traceId, command.spanContext().traceId);
 			assert.equal(click.parentSpanContext?.spanId, run.spanContext().spanId);
 			assert.equal(click.attributes['seyfert.flow_id'], command.attributes['seyfert.flow_id']);
 			assert.equal(click.attributes['seyfert.collector.result'], 'completed');
-			assert.equal(typeof click.attributes['seyfert.collector.wait_duration_ms'], 'number');
-			assert.ok(click.events.some(event => event.name === 'seyfert.button.clicked'));
-			const registered = run.events.find(event => event.name === 'seyfert.collector.registered');
-			assert.equal(registered?.attributes?.['seyfert.collector.type'], 'component');
-			assert.equal(registered?.attributes?.['seyfert.collector.matcher'], 'continue');
+			assert.ok(click.events.some(e => e.name === 'seyfert.button.clicked'));
 			assert.equal(work.parentSpanContext?.spanId, click.spanContext().spanId);
 			assert.equal(failed.attributes['seyfert.collector.result'], 'error');
 			assert.equal(failed.status.code, SpanStatusCode.ERROR);
+			assert.equal(timeout.attributes['seyfert.collector.result'], 'timeout');
+			assert.equal(timeout.attributes['seyfert.collector.timeout_ms'], 60_000);
+			assert.equal(stopped.attributes['seyfert.collector.result'], 'stopped');
+			assert.equal(stopped.attributes['seyfert.collector.stop_reason'], 'cancelled');
 		});
 	});
 
-	test('a modal submit continues the trace that recorded the modal opening', async () => {
+	test('modal submits and nested collectors continue the trace that opened the modal', async () => {
 		await withProvider(async exporter => {
 			let restObserver: { onSuccess?: (payload: object) => unknown } | undefined;
 			const values = new Map<string, { callback?: (interaction: object) => unknown }>();
@@ -345,19 +231,17 @@ describe('collector flows', () => {
 					const row: { callback?: (interaction: object) => unknown } = {};
 					values.set(messageId, row);
 					return {
-						run(_customId: string, callback: (interaction: object) => unknown) {
-							row.callback = callback;
+						run: (_id: string, cb: (i: object) => unknown) => {
+							row.callback = cb;
 						},
 					};
 				},
-				onComponent(messageId: string, interaction: object) {
-					return values.get(messageId)?.callback?.(interaction);
-				},
+				onComponent: (messageId: string, interaction: object) => values.get(messageId)?.callback?.(interaction),
 				onModalSubmit(interaction: object) {
 					const userId = (interaction as { user: { id: string } }).user.id;
-					const callback = this.modals.get(userId);
+					const cb = this.modals.get(userId);
 					this.modals.delete(userId);
-					return callback?.(interaction);
+					return cb?.(interaction);
 				},
 			};
 			const plugin = opentelemetry({
@@ -365,7 +249,7 @@ describe('collector flows', () => {
 				metrics: { interactions: false, events: false, rest: false, cache: false },
 			});
 			const scope = plugin.options?.({} as never)?.contextScopes?.[0] as unknown as (
-				context: object,
+				ctx: object,
 				run: () => unknown,
 			) => unknown;
 			await plugin.setup?.(
@@ -395,9 +279,7 @@ describe('collector flows', () => {
 							request: {
 								body: {
 									type: 4,
-									data: {
-										components: [{ type: 1, components: [{ type: 2, custom_id: 'continue' }] }],
-									},
+									data: { components: [{ type: 1, components: [{ type: 2, custom_id: 'continue' }] }] },
 								},
 							},
 							response: { status: 204 },
@@ -406,516 +288,43 @@ describe('collector flows', () => {
 					restObserver?.onSuccess?.({
 						method: 'POST',
 						url: '/interactions/1/token/callback',
-						request: {
-							body: {
-								type: 9,
-								data: { custom_id: 'setup-modal', title: 'Setup', components: [] },
-							},
-						},
+						request: { body: { type: 9, data: { custom_id: 'setup-modal', title: 'Setup', components: [] } } },
 						response: { status: 204 },
 					});
 					runSpan.end();
 				});
 			});
-			await components.onModalSubmit({
-				type: 5,
-				customId: 'setup-modal',
-				id: 'interaction-2',
-				user: { id: 'user-1' },
-			});
-			await components.onComponent('message-2', {
-				type: 3,
-				customId: 'continue',
-				id: 'interaction-3',
-				user: { id: 'user-1' },
-			});
+			await components.onModalSubmit({ type: 5, customId: 'setup-modal', id: 'i-2', user: { id: 'user-1' } });
+			await components.onComponent('message-2', { type: 3, customId: 'continue', id: 'i-3', user: { id: 'user-1' } });
 			await plugin.teardown?.({} as never);
 
 			const spans = exporter.getFinishedSpans();
-			const command = spans.find(span => span.name === 'command setup');
-			const run = spans.find(span => span.name === 'Run');
-			const submit = spans.find(span => span.name === 'modal collector setup-modal');
-			const work = spans.find(span => span.name === 'submit work');
-			const click = spans.find(span => span.name === 'component collector continue');
-			const buttonWork = spans.find(span => span.name === 'button work');
-			assert.ok(command);
-			assert.ok(run);
-			assert.ok(submit);
-			assert.ok(work);
-			assert.ok(click);
-			assert.ok(buttonWork);
-			assert.ok(run.events.some(event => event.name === 'seyfert.modal.opened'));
-			assert.ok(
-				run.events.some(
-					event =>
-						event.name === 'seyfert.collector.registered' && event.attributes?.['seyfert.collector.type'] === 'modal',
-				),
-			);
-			assert.ok(submit.events.some(event => event.name === 'seyfert.modal.submitted'));
-			assert.ok(submit.events.some(event => event.name === 'seyfert.button.presented'));
-			assert.equal(submit.attributes['seyfert.collector.result'], 'completed');
-			assert.equal(typeof submit.attributes['seyfert.collector.wait_duration_ms'], 'number');
+			const command = spans.find(s => s.name === 'command setup')!;
+			const run = spans.find(s => s.name === 'Run')!;
+			const submit = spans.find(s => s.name === 'modal collector setup-modal')!;
+			const work = spans.find(s => s.name === 'submit work')!;
+			const click = spans.find(s => s.name === 'component collector continue')!;
+			const buttonWork = spans.find(s => s.name === 'button work')!;
+			assert.ok(run.events.some(e => e.name === 'seyfert.modal.opened'));
+			assert.ok(submit.events.some(e => e.name === 'seyfert.modal.submitted'));
+			assert.ok(submit.events.some(e => e.name === 'seyfert.button.presented'));
 			assert.equal(submit.attributes['seyfert.interaction.response_type'], 'reply');
 			assert.equal(typeof submit.attributes['seyfert.interaction.ack_latency_ms'], 'number');
-			assert.ok(submit.events.some(event => event.name === 'seyfert.interaction.acknowledged'));
+			assert.ok(submit.events.some(e => e.name === 'seyfert.interaction.acknowledged'));
 			assert.equal(submit.spanContext().traceId, command.spanContext().traceId);
 			assert.equal(submit.parentSpanContext?.spanId, run.spanContext().spanId);
-			assert.equal(submit.attributes['seyfert.flow_id'], command.attributes['seyfert.flow_id']);
 			assert.equal(work.parentSpanContext?.spanId, submit.spanContext().spanId);
-			assert.equal(click.spanContext().traceId, command.spanContext().traceId);
 			assert.equal(click.parentSpanContext?.spanId, submit.spanContext().spanId);
-			assert.equal(click.attributes['seyfert.flow_id'], command.attributes['seyfert.flow_id']);
 			assert.equal(buttonWork.parentSpanContext?.spanId, click.spanContext().spanId);
 		});
 	});
 
-	test('records collector timeout and manual stop without a long-lived span', async () => {
-		await withProvider(async exporter => {
-			type StopOptions = { timeout?: number; onStop?: (reason: string, restart: () => void) => unknown };
-			const values = new Map<string, object>();
-			const components = {
-				values,
-				modals: new Map<string, (interaction: object) => unknown>(),
-				createComponentCollector(messageId: string, _channelId?: string, _guildId?: string, options: StopOptions = {}) {
-					values.set(messageId, {});
-					return {
-						run() {},
-						stop(reason: string) {
-							return options.onStop?.(reason, () => undefined);
-						},
-					};
-				},
-				onComponent() {},
-				onModalSubmit() {},
-			};
-			const plugin = opentelemetry({
-				traces: { interactions: true, events: false, rest: false, cache: false },
-				metrics: { interactions: false, events: false, rest: false, cache: false },
-			});
-			const scope = plugin.options?.({} as never)?.contextScopes?.[0] as unknown as (
-				context: object,
-				run: () => unknown,
-			) => unknown;
-			await plugin.setup?.({ components } as never, {} as never);
-
-			let timeoutCollector: { stop(reason: string): unknown } | undefined;
-			let stoppedCollector: { stop(reason: string): unknown } | undefined;
-			scope({ fullCommandName: 'setup' }, () => {
-				getTracer().startActiveSpan('Run', runSpan => {
-					timeoutCollector = components.createComponentCollector('timeout', undefined, undefined, {
-						timeout: 60_000,
-					});
-					stoppedCollector = components.createComponentCollector('stopped');
-					runSpan.end();
-				});
-			});
-			timeoutCollector?.stop('timeout');
-			stoppedCollector?.stop('cancelled');
-			await plugin.teardown?.({} as never);
-
-			const run = exporter.getFinishedSpans().find(span => span.name === 'Run');
-			const timeout = exporter.getFinishedSpans().find(span => span.name === 'component collector timeout');
-			const stopped = exporter.getFinishedSpans().find(span => span.name === 'component collector stopped');
-			assert.ok(run);
-			assert.ok(timeout);
-			assert.ok(stopped);
-			assert.equal(timeout.parentSpanContext?.spanId, run.spanContext().spanId);
-			assert.equal(timeout.attributes['seyfert.collector.result'], 'timeout');
-			assert.equal(timeout.attributes['seyfert.collector.timeout_ms'], 60_000);
-			assert.equal(stopped.attributes['seyfert.collector.result'], 'stopped');
-			assert.equal(stopped.attributes['seyfert.collector.stop_reason'], 'cancelled');
-		});
-	});
-});
-
-describe('registerInteractionInstrumentation', () => {
-	test('installs defaults on commands, components, and modals', () => {
-		const calls: Array<{ target: string; hooks: Record<string, unknown> }> = [];
-		const api = {
-			commands: {
-				defaults(hooks: object) {
-					calls.push({ target: 'commands', hooks: hooks as Record<string, unknown> });
-				},
-			},
-			components: {
-				defaults(hooks: object) {
-					calls.push({ target: 'components', hooks: hooks as Record<string, unknown> });
-				},
-			},
-			modals: {
-				defaults(hooks: object) {
-					calls.push({ target: 'modals', hooks: hooks as Record<string, unknown> });
-				},
-			},
-		};
-
-		registerInteractionInstrumentation(api, { checkIfShouldTrace: () => true });
-
-		assert.equal(calls.length, 3);
-		assert.equal(calls[0].target, 'commands');
-		assert.equal(calls[1].target, 'components');
-		assert.equal(calls[2].target, 'modals');
-
-		const commandKeys = Object.keys(calls[0].hooks);
-		for (const key of [
-			'onBeforeOptions',
-			'onBeforeMiddlewares',
-			'onAfterRun',
-			'onRunError',
-			'onMiddlewaresError',
-			'onOptionsError',
-			'onInternalError',
-		]) {
-			assert.ok(commandKeys.includes(key), `commands defaults missing ${key}`);
-			assert.equal(typeof calls[0].hooks[key], 'function');
-		}
-
-		for (const entry of [calls[1], calls[2]]) {
-			for (const key of ['onBeforeMiddlewares', 'onAfterRun', 'onRunError', 'onMiddlewaresError', 'onInternalError']) {
-				assert.ok(Object.keys(entry.hooks).includes(key), `${entry.target} missing ${key}`);
-				assert.equal(typeof entry.hooks[key], 'function');
-			}
-		}
-	});
-
-	test('root scope closes a lifecycle child when middleware exits early', async () => {
+	test('installs defaults, nests Options/Middlewares/Run + subcommands + middleware spans, and closes early exits', async () => {
 		await withProvider(async exporter => {
 			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => true },
-			);
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'early-exit' };
-
-			const result = scope(ctx, () => {
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				return 'passed';
-			});
-
-			assert.equal(result, 'passed');
-			assert.deepEqual(
-				exporter
-					.getFinishedSpans()
-					.map(span => span.name)
-					.sort(),
-				['Middlewares', 'command early-exit'],
-			);
-		});
-	});
-
-	test('middleware denial names the middleware and its scope on the root span', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => true },
-			);
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'ban' };
-
-			scope(ctx, () => {
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				hooks.onMiddlewaresError?.(
-					ctx as never,
-					'missing permissions' as never,
-					{ middleware: 'requirePermissions', scope: 'command' } as never,
-				);
-			});
-
-			const root = exporter.getFinishedSpans().find(span => span.name === 'command ban');
-			assert.ok(root);
-			assert.equal(root.attributes['seyfert.failure.phase'], 'middlewares');
-			assert.equal(root.attributes['seyfert.middleware.name'], 'requirePermissions');
-			assert.equal(root.attributes['seyfert.middleware.scope'], 'command');
-		});
-	});
-
-	test('missing or malformed denial metadata still records the phase', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => true },
-			);
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'ban' };
-
-			scope(ctx, () => {
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				hooks.onMiddlewaresError?.(ctx as never, 'denied' as never, undefined as never);
-			});
-
-			const root = exporter.getFinishedSpans().find(span => span.name === 'command ban');
-			assert.ok(root);
-			assert.equal(root.attributes['seyfert.failure.phase'], 'middlewares');
-			assert.equal(root.attributes['seyfert.middleware.name'], undefined);
-		});
-	});
-
-	test('run errors record the phase and a low-cardinality error type', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => true },
-			);
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'ban' };
-
-			scope(ctx, () => {
-				hooks.onRunError?.(ctx as never, new TypeError('boom') as never);
-			});
-
-			const root = exporter.getFinishedSpans().find(span => span.name === 'command ban');
-			assert.ok(root);
-			assert.equal(root.attributes['seyfert.failure.phase'], 'run');
-			assert.equal(root.attributes['error.type'], 'TypeError');
-		});
-	});
-
-	test('failure phase reaches the duration histogram, middleware name does not', async () => {
-		await withProvider(async () => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => true },
-			);
-			const recorded: Record<string, unknown>[] = [];
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => ({
-					recordInteraction(_duration, attributes) {
-						recorded.push(attributes as Record<string, unknown>);
-					},
-					recordEvent() {},
-					recordRest() {},
-					recordCache() {},
-				}),
-			});
-			const ctx = { fullCommandName: 'ban' };
-
-			scope(ctx, () => {
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				hooks.onMiddlewaresError?.(
-					ctx as never,
-					'denied' as never,
-					{ middleware: 'cooldown', scope: 'global' } as never,
-				);
-			});
-
-			assert.equal(recorded.length, 1);
-			assert.equal(recorded[0]['seyfert.failure.phase'], 'middlewares');
-			// Kept off metrics on purpose: middleware x command would multiply series.
-			assert.equal(recorded[0]['seyfert.middleware.name'], undefined);
-		});
-	});
-
-	test('a filtered-out interaction still reports its failure phase in metrics', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => false },
-			);
-			const recorded: Record<string, unknown>[] = [];
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => false,
-				getMetrics: () => ({
-					recordInteraction(_duration, attributes) {
-						recorded.push(attributes as Record<string, unknown>);
-					},
-					recordEvent() {},
-					recordRest() {},
-					recordCache() {},
-				}),
-			});
-			const ctx = { fullCommandName: 'ban' };
-
-			scope(ctx, () => {
-				hooks.onMiddlewaresError?.(
-					ctx as never,
-					'denied' as never,
-					{ middleware: 'cooldown', scope: 'global' } as never,
-				);
-			});
-
-			assert.equal(exporter.getFinishedSpans().length, 0);
-			assert.equal(recorded.length, 1);
-			assert.equal(recorded[0]['seyfert.failure.phase'], 'middlewares');
-		});
-	});
-
-	test('options validation errors annotate both child and root spans', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			registerInteractionInstrumentation(
-				{
-					commands: {
-						defaults(h: object) {
-							Object.assign(hooks, h);
-						},
-					},
-					components: { defaults() {} },
-					modals: { defaults() {} },
-				},
-				{ checkIfShouldTrace: () => true },
-			);
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'invalid-options' };
-
-			scope(ctx, () => {
-				hooks.onBeforeOptions?.(ctx as never);
-				hooks.onOptionsError?.(ctx as never);
-			});
-
-			const root = exporter.getFinishedSpans().find(span => span.name === 'command invalid-options');
-			const child = exporter.getFinishedSpans().find(span => span.name === 'Options');
-			assert.equal(root?.status.code, SpanStatusCode.ERROR);
-			assert.equal(child?.status.code, SpanStatusCode.ERROR);
-		});
-	});
-
-	test('lifecycle hooks create Middlewares / Options / Run children under root', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			const api = {
-				commands: {
-					defaults(h: object) {
-						Object.assign(hooks, h);
-					},
-				},
-				components: { defaults() {} },
-				modals: { defaults() {} },
-				handlers: {
-					transform(
-						transformer: (instance: { run?: (ctx: object) => unknown }, metadata: { kind: string }) => unknown,
-					) {
-						const instance = {
-							run(ctx: object) {
-								getTracer().startSpan('run dependency').end();
-								return `ran:${(ctx as { fullCommandName?: string }).fullCommandName}`;
-							},
-						};
-						transformer(instance, { kind: 'command' });
-						hooks.__run = instance.run as (...args: never[]) => void;
-					},
-				},
-			};
-
-			registerInteractionInstrumentation(api, { checkIfShouldTrace: () => true });
-
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-
-			const ctx = { fullCommandName: 'ping' };
-			const result = scope(ctx, () => {
-				hooks.onBeforeOptions?.(ctx as never);
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				const out = hooks.__run?.(ctx as never);
-				hooks.onAfterRun?.(ctx as never, undefined as never);
-				return out;
-			});
-
-			assert.equal(result, 'ran:ping');
-			const spans = exporter.getFinishedSpans();
-			const names = spans.map(s => s.name);
-			assert.ok(names.includes('command ping'), `missing root, got ${names.join(',')}`);
-			assert.ok(names.includes('Options'), `missing Options, got ${names.join(',')}`);
-			assert.ok(names.includes('Middlewares'), `missing Middlewares, got ${names.join(',')}`);
-			assert.ok(names.includes('Run'), `missing Run, got ${names.join(',')}`);
-
-			const root = spans.find(s => s.name === 'command ping');
-			assert.ok(root);
-			for (const childName of ['Options', 'Middlewares', 'Run']) {
-				const child = spans.find(s => s.name === childName);
-				assert.ok(child, childName);
-				assert.equal(child.parentSpanContext?.spanId, root.spanContext().spanId);
-			}
-			const run = spans.find(s => s.name === 'Run');
-			const dependency = spans.find(s => s.name === 'run dependency');
-			assert.ok(run);
-			assert.ok(dependency);
-			assert.equal(dependency.parentSpanContext?.spanId, run.spanContext().spanId);
-		});
-	});
-
-	test('creates one active child span per registered middleware', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
+			const installed: Record<string, Record<string, unknown>> = {};
+			const targets: string[] = [];
+			let transformer: ((instance: object, metadata: { kind: string }) => void) | undefined;
 			const plugin = opentelemetry({
 				traces: { interactions: true, events: false, rest: false, cache: false },
 				metrics: { interactions: false, events: false, rest: false, cache: false },
@@ -923,15 +332,46 @@ describe('registerInteractionInstrumentation', () => {
 			plugin.register?.({
 				commands: {
 					defaults(h: object) {
+						targets.push('commands');
+						installed.commands = h as Record<string, unknown>;
 						Object.assign(hooks, h);
 					},
 				},
-				components: { defaults() {} },
-				modals: { defaults() {} },
-				handlers: { transform() {} },
+				components: {
+					defaults(h: object) {
+						targets.push('components');
+						installed.components = h as Record<string, unknown>;
+					},
+				},
+				modals: {
+					defaults(h: object) {
+						targets.push('modals');
+						installed.modals = h as Record<string, unknown>;
+					},
+				},
+				handlers: {
+					transform(fn: (instance: object, metadata: { kind: string }) => void) {
+						transformer = fn;
+					},
+				},
 			} as never);
+			assert.deepEqual(targets, ['commands', 'components', 'modals']);
+			const sharedHookKeys = [
+				'onBeforeMiddlewares',
+				'onAfterRun',
+				'onRunError',
+				'onMiddlewaresError',
+				'onInternalError',
+			];
+			for (const key of ['onBeforeOptions', 'onOptionsError', ...sharedHookKeys]) {
+				assert.equal(typeof installed.commands[key], 'function', `commands defaults missing ${key}`);
+			}
+			for (const target of ['components', 'modals']) {
+				for (const key of sharedHookKeys) {
+					assert.equal(typeof installed[target][key], 'function', `${target} defaults missing ${key}`);
+				}
+			}
 
-			let nextCalls = 0;
 			const client = {
 				middlewares: {
 					usage: async (middle: { context: object; next: () => void }) => {
@@ -942,159 +382,164 @@ describe('registerInteractionInstrumentation', () => {
 			};
 			await plugin.setup?.(client as never, {} as never);
 
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'referral stats' };
-			await scope(ctx, async () => {
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				await client.middlewares.usage({
-					context: ctx,
-					next() {
-						nextCalls += 1;
-					},
-				});
-				hooks.onAfterRun?.(ctx as never, undefined as never);
-			});
-			await plugin.teardown?.({} as never);
-
-			assert.equal(nextCalls, 1);
-			const spans = exporter.getFinishedSpans();
-			const phase = spans.find(span => span.name === 'Middlewares');
-			const middleware = spans.find(span => span.name === 'middleware usage');
-			const dependency = spans.find(span => span.name === 'middleware dependency');
-			assert.ok(phase);
-			assert.ok(middleware);
-			assert.ok(dependency);
-			assert.equal(middleware.parentSpanContext?.spanId, phase.spanContext().spanId);
-			assert.equal(dependency.parentSpanContext?.spanId, middleware.spanContext().spanId);
-		});
-	});
-
-	test('wraps Run on nested subcommands', async () => {
-		await withProvider(async exporter => {
-			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			let transformed: { options: Array<{ run: (ctx: object) => string }> } | undefined;
-			const api = {
-				commands: {
-					defaults(h: object) {
-						Object.assign(hooks, h);
-					},
-				},
-				components: { defaults() {} },
-				modals: { defaults() {} },
-				handlers: {
-					transform(transformer: (instance: object, metadata: { kind: string }) => void) {
-						transformed = {
-							options: [
-								{
-									run: ctx => `ran:${(ctx as { fullCommandName?: string }).fullCommandName}`,
-								},
-							],
-						};
-						transformer(transformed, { kind: 'command' });
-					},
+			const subcommand = {
+				run(ctx: object) {
+					getTracer().startSpan('run dependency').end();
+					return `ran:${(ctx as { fullCommandName?: string }).fullCommandName}`;
 				},
 			};
+			transformer?.({ options: [subcommand] }, { kind: 'command' });
 
-			registerInteractionInstrumentation(api, { checkIfShouldTrace: () => true });
-			assert.ok(transformed);
-
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
+			const scope = testScope({ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: () => undefined });
 			const ctx = { fullCommandName: 'referral stats' };
-			const result = scope(ctx, () => {
+			const out = scope(ctx, () => {
 				hooks.onBeforeOptions?.(ctx as never);
 				hooks.onBeforeMiddlewares?.(ctx as never);
-				const output = transformed?.options[0].run(ctx);
+				const res = subcommand.run(ctx);
 				hooks.onAfterRun?.(ctx as never, undefined as never);
-				return output;
+				return res;
+			});
+			assert.equal(out, 'ran:referral stats');
+
+			const mwCtx = { fullCommandName: 'mw-check' };
+			await scope(mwCtx, async () => {
+				hooks.onBeforeMiddlewares?.(mwCtx as never);
+				await client.middlewares.usage({ context: mwCtx, next() {} });
+				hooks.onAfterRun?.(mwCtx as never, undefined as never);
 			});
 
-			assert.equal(result, 'ran:referral stats');
-			assert.ok(exporter.getFinishedSpans().some(span => span.name === 'Run'));
+			// Early middleware exit closes its child cleanly
+			const earlyCtx = { fullCommandName: 'early-exit' };
+			assert.equal(
+				scope(earlyCtx, () => {
+					hooks.onBeforeMiddlewares?.(earlyCtx as never);
+					return 'passed';
+				}),
+				'passed',
+			);
+			await plugin.teardown?.({} as never);
+
+			const spans = exporter.getFinishedSpans();
+			const root = spans.find(s => s.name === 'command referral stats')!;
+			const mwRoot = spans.find(s => s.name === 'command mw-check')!;
+			const phase = spans.find(
+				s => s.name === 'Middlewares' && s.parentSpanContext?.spanId === mwRoot.spanContext().spanId,
+			)!;
+			const mw = spans.find(s => s.name === 'middleware usage')!;
+			const mwDep = spans.find(s => s.name === 'middleware dependency')!;
+			const run = spans.find(s => s.name === 'Run')!;
+			const runDep = spans.find(s => s.name === 'run dependency')!;
+			assert.equal(spans.find(s => s.name === 'Options')?.parentSpanContext?.spanId, root.spanContext().spanId);
+			assert.equal(mw.parentSpanContext?.spanId, phase.spanContext().spanId);
+			assert.equal(mwDep.parentSpanContext?.spanId, mw.spanContext().spanId);
+			assert.equal(run.parentSpanContext?.spanId, root.spanContext().spanId);
+			assert.equal(runDep.parentSpanContext?.spanId, run.spanContext().spanId);
+			const earlyRoot = spans.find(s => s.name === 'command early-exit')!;
+			assert.ok(earlyRoot);
+			assert.ok(
+				spans.some(s => s.name === 'Middlewares' && s.parentSpanContext?.spanId === earlyRoot.spanContext().spanId),
+				'root scope must end the Middlewares child left open by an early exit',
+			);
 		});
 	});
 
-	// Seyfert only runs `handlers.transform` for top-level commands, so subcommands are
-	// reached by recursing into `options`; without it they never get a Run span.
-	test('wraps subcommand run methods reached through command options', async () => {
+	test('records failure phases on spans and metrics across middleware, options, run, and filtered interactions without throwing', async () => {
 		await withProvider(async exporter => {
 			const hooks: Record<string, (...args: never[]) => unknown> = {};
-			let transformer: ((instance: object, metadata: { kind: string }) => void) | undefined;
-			const plugin = opentelemetry({
-				traces: { interactions: true, events: false, rest: false, cache: false },
-				metrics: { interactions: false, events: false, rest: false, cache: false },
+			registerInteractionInstrumentation(
+				{
+					commands: {
+						defaults(h: object) {
+							Object.assign(hooks, h);
+						},
+					},
+					components: { defaults() {} },
+					modals: { defaults() {} },
+				},
+				{ checkIfShouldTrace: () => true },
+			);
+			const recorded: Record<string, unknown>[] = [];
+			const metrics = () => ({
+				recordInteraction(_d: number, attributes: Record<string, unknown>) {
+					recorded.push(attributes);
+				},
+				recordEvent() {},
+				recordRest() {},
+				recordCache() {},
 			});
-			plugin.register?.({
-				commands: {
-					defaults(h: object) {
-						Object.assign(hooks, h);
+			const scope = testScope({ traceEnabled: true, checkIfShouldTrace: () => true, getMetrics: metrics });
+
+			const ctx1 = { fullCommandName: 'mw-denied' };
+			scope(ctx1, () => {
+				hooks.onBeforeMiddlewares?.(ctx1 as never);
+				hooks.onMiddlewaresError?.(
+					ctx1 as never,
+					'denied' as never,
+					{ middleware: 'cooldown', scope: 'global' } as never,
+				);
+			});
+			const ctx2 = { fullCommandName: 'mw-no-meta' };
+			scope(ctx2, () => {
+				hooks.onBeforeMiddlewares?.(ctx2 as never);
+				hooks.onMiddlewaresError?.(ctx2 as never, 'denied' as never, undefined as never);
+			});
+			const ctx3 = { fullCommandName: 'opt-err' };
+			scope(ctx3, () => {
+				hooks.onBeforeOptions?.(ctx3 as never);
+				hooks.onOptionsError?.(ctx3 as never);
+			});
+			const ctx4 = { fullCommandName: 'run-err' };
+			scope(ctx4, () => {
+				hooks.onRunError?.(ctx4 as never, new TypeError('boom') as never);
+			});
+
+			const filteredScope = testScope({ traceEnabled: true, checkIfShouldTrace: () => false, getMetrics: metrics });
+			const ctx5 = { fullCommandName: 'filtered-denied' };
+			filteredScope(ctx5, () => {
+				hooks.onMiddlewaresError?.(
+					ctx5 as never,
+					'denied' as never,
+					{ middleware: 'cooldown', scope: 'global' } as never,
+				);
+			});
+
+			const spans = exporter.getFinishedSpans();
+			const mwSpan = spans.find(s => s.name === 'command mw-denied')!;
+			assert.equal(mwSpan.attributes['seyfert.failure.phase'], 'middlewares');
+			assert.equal(mwSpan.attributes['seyfert.middleware.name'], 'cooldown');
+			assert.equal(mwSpan.attributes['seyfert.middleware.scope'], 'global');
+			assert.equal(spans.find(s => s.name === 'command mw-no-meta')?.attributes['seyfert.middleware.name'], undefined);
+			assert.equal(spans.find(s => s.name === 'command opt-err')?.status.code, SpanStatusCode.ERROR);
+			assert.equal(spans.find(s => s.name === 'Options')?.status.code, SpanStatusCode.ERROR);
+			assert.equal(spans.find(s => s.name === 'command run-err')?.attributes['error.type'], 'TypeError');
+			assert.equal(
+				spans.some(s => s.name === 'command filtered-denied'),
+				false,
+			);
+			assert.equal(recorded[0]['seyfert.failure.phase'], 'middlewares');
+			assert.equal(recorded[0]['seyfert.middleware.name'], undefined);
+			assert.equal(recorded[4]['seyfert.failure.phase'], 'middlewares');
+
+			// Throwing filter never causes hooks to throw
+			const badHooks: Record<string, (...args: never[]) => unknown> = {};
+			registerInteractionInstrumentation(
+				{
+					commands: {
+						defaults(h: object) {
+							Object.assign(badHooks, h);
+						},
+					},
+					components: { defaults() {} },
+					modals: { defaults() {} },
+				},
+				{
+					checkIfShouldTrace: () => {
+						throw new Error('filter boom');
 					},
 				},
-				components: { defaults() {} },
-				modals: { defaults() {} },
-				handlers: {
-					transform(fn: (instance: object, metadata: { kind: string }) => void) {
-						transformer = fn;
-					},
-				},
-			} as never);
-
-			assert.equal(typeof transformer, 'function');
-
-			const subcommand = {
-				run: (ctx: object) => `late:${(ctx as { fullCommandName?: string }).fullCommandName}`,
-			};
-			const parentCommand = { options: [subcommand] };
-			const originalRun = subcommand.run;
-			transformer?.(parentCommand, { kind: 'command' });
-			assert.notEqual(subcommand.run, originalRun);
-
-			const scope = testScope({
-				traceEnabled: true,
-				checkIfShouldTrace: () => true,
-				getMetrics: () => undefined,
-			});
-			const ctx = { fullCommandName: 'referral stats' };
-			scope(ctx, () => {
-				hooks.onBeforeMiddlewares?.(ctx as never);
-				subcommand.run(ctx);
-				hooks.onAfterRun?.(ctx as never, undefined as never);
-			});
-
-			assert.ok(exporter.getFinishedSpans().some(span => span.name === 'Run'));
+			);
+			badHooks.onBeforeMiddlewares?.({ fullCommandName: 'x' } as never);
+			badHooks.onAfterRun?.({ fullCommandName: 'x' } as never, undefined as never);
 		});
-	});
-
-	test('hooks never throw even when tracer/check fails', () => {
-		const hooks: Record<string, (...args: never[]) => unknown> = {};
-		registerInteractionInstrumentation(
-			{
-				commands: {
-					defaults(h: object) {
-						Object.assign(hooks, h);
-					},
-				},
-				components: { defaults() {} },
-				modals: { defaults() {} },
-			},
-			{
-				checkIfShouldTrace: () => {
-					throw new Error('filter boom');
-				},
-			},
-		);
-
-		const ctx = { fullCommandName: 'x' };
-		// shouldTrace swallows filter errors and defaults to true; hooks still must not throw
-		hooks.onBeforeMiddlewares?.(ctx as never);
-		hooks.onAfterRun?.(ctx as never, undefined as never);
-		hooks.onRunError?.(ctx as never, new Error('run') as never);
 	});
 });

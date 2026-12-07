@@ -1,8 +1,11 @@
 import { RuleTester } from '@typescript-eslint/rule-tester';
-import { afterAll, describe, it } from 'vitest';
+import { describe, it } from 'vitest';
 
 // Wire @typescript-eslint/rule-tester to the vitest runner.
-RuleTester.afterAll = afterAll;
+// Leave `afterAll` as a no-op because vitest runs all rule files sequentially in one
+// non-isolated worker: clearing `@typescript-eslint/parser`'s cache after every file
+// forces all 15 files to rebuild the `seyfert` TypeScript program from scratch.
+RuleTester.afterAll = () => {};
 RuleTester.describe = describe;
 RuleTester.it = it;
 RuleTester.itOnly = it.only;
@@ -12,8 +15,10 @@ RuleTester.itOnly = it.only;
  * against the real `seyfert` types resolved from `node_modules`, so the
  * type-aware rules behave exactly as they would in a consumer project.
  */
+let sharedTester: RuleTester | undefined;
+
 export function createTester(): RuleTester {
-	return new RuleTester({
+	return (sharedTester ??= new RuleTester({
 		languageOptions: {
 			parserOptions: {
 				projectService: {
@@ -23,5 +28,5 @@ export function createTester(): RuleTester {
 				tsconfigRootDir: import.meta.dirname,
 			},
 		},
-	});
+	}));
 }

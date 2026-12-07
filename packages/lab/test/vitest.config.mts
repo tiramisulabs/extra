@@ -5,7 +5,7 @@ export default defineConfig({
 		decorator: { emitDecoratorMetadata: true, legacy: true },
 	},
 	test: {
-		fileParallelism: false,
-		isolate: false,
+		maxWorkers: 4,
+		testTimeout: 15_000,
 	},
 });

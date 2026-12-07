@@ -33,7 +33,7 @@ describe('request deduplication', () => {
 		assert.equal(deduplicator.claim('service', 'request-2', 'other').kind, 'owner');
 	});
 
-	test('is stable across nested object key order', () => {
+	test('fingerprints are stable across key order and frame file boundaries without collisions', () => {
 		const first = requestFingerprint(
 			{ ...request, body: { content: 'same', nested: { first: 1, second: 2 } } },
 			undefined,
@@ -44,11 +44,8 @@ describe('request deduplication', () => {
 			undefined,
 			'token',
 		);
-
 		assert.equal(first, second);
-	});
 
-	test('frames file metadata and bytes without structural collisions', () => {
 		const metadata = {
 			key: 'second',
 			filename: 'second.bin',
@@ -69,7 +66,6 @@ describe('request deduplication', () => {
 
 		const oneFile = requestFingerprint(request, [{ ...firstFile, data: ambiguousBytes }], 'token');
 		const twoFiles = requestFingerprint(request, [firstFile, secondFile], 'token');
-
 		assert.notEqual(oneFile, twoFiles);
 	});
 });

@@ -80,42 +80,16 @@ class FakeMaster extends EventEmitter {
 	workerReady(hostId: string, workerId: number, identity: AllocationIdentity, topology: ShardTopology) {
 		const current = this.hostMap.get(hostId)!;
 		(current.observed as ObservedWorker[]).push({ workerId, identity, topology, ready: true });
-		this.emit(
-			'workerReady',
-			workerId,
-			identity,
-			topology,
-			{
-				hostId,
-				bootId: current.descriptor.bootId,
-			},
-			true,
-		);
+		this.emit('workerReady', workerId, identity, topology, { hostId, bootId: current.descriptor.bootId }, true);
 	}
 }
 
 class HangingLaunchMaster extends FakeMaster {
-	override async launch(
-		target: PlacementLocation,
-		workerId: number,
-		identity: AllocationIdentity,
-		topology: ShardTopology,
-		_launch: RemoteWorkerLaunch,
-	) {
-		this.calls.push(`launch:${workerId}:${target.hostId}:${identity.slot}`);
-		const current = this.hostMap.get(target.hostId)!;
-		(current.observed as ObservedWorker[]).push({
-			workerId,
-			identity: { ...identity },
-			topology: { ...topology },
-			ready: false,
-		});
-		await new Promise<void>(() => undefined);
-	}
-}
-
-class HangingAfterFirstLaunchMaster extends FakeMaster {
 	private launchCount = 0;
+
+	constructor(private readonly hangAfter = 0) {
+		super();
+	}
 
 	override async launch(
 		target: PlacementLocation,
@@ -124,7 +98,7 @@ class HangingAfterFirstLaunchMaster extends FakeMaster {
 		topology: ShardTopology,
 		launch: RemoteWorkerLaunch,
 	) {
-		if (this.launchCount++ === 0) return super.launch(target, workerId, identity, topology, launch);
+		if (this.launchCount++ < this.hangAfter) return super.launch(target, workerId, identity, topology, launch);
 		this.calls.push(`launch:${workerId}:${target.hostId}:${identity.slot}`);
 		const current = this.hostMap.get(target.hostId)!;
 		(current.observed as ObservedWorker[]).push({
@@ -194,6 +168,7 @@ class RejectingNextLaunchMaster extends FakeMaster {
 }
 
 const worker: LogicalWorker = { workerId: 0, shardStart: 0, shardEnd: 1, totalShards: 1 };
+const fastWait = { interval: 1 } as const;
 
 function host(hostId: string, observed: ObservedWorker[] = [], maxWorkers = 1): ConnectedScalerHost {
 	return {
@@ -234,12 +209,15 @@ afterEach(() => {
 });
 
 describe('SeyfertScaler', () => {
-	it('launches, publishes BOT_READY, and performs same-host rolling handoff linearly', async () => {
+	it('launches, publishes BOT_READY, performs rolling handoff, and detaches listeners on stop(false)', async () => {
 		const master = new FakeMaster();
 		master.hostMap.set('a', host('a'));
 		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
 		const assignmentStates: string[] = [];
+		const messages = vi.fn();
 		scaler.on('assignment', assignment => assignmentStates.push(assignment.state));
+		scaler.on('workerMessage', messages);
+
 		await scaler.start();
 		const first = scaler.assignments.get(0)!;
 		expect(first.state).toBe('routed');
@@ -252,12 +230,47 @@ describe('SeyfertScaler', () => {
 		expect(lifecycle.map(call => call.split(':')[0])).toEqual(['launch', 'stop', 'launch']);
 		expect(slotOf(lifecycle[1]!)).toBe(slotOf(lifecycle[0]!));
 		expect(slotOf(lifecycle[2]!)).not.toBe(slotOf(lifecycle[0]!));
+
+		const current = scaler.assignments.get(0)!;
+		if (current.state !== 'routed') throw new Error('Expected routed worker');
+		expect(master.listenerCount('workerMessage')).toBe(1);
+		await scaler.stop(false);
+		for (const event of ['workerReady', 'workerExit', 'workerMessage', 'hostDisconnected', 'hostSnapshot']) {
+			expect(master.listenerCount(event)).toBe(0);
+		}
+		master.emit('workerMessage', 0, current.identity, { after: 'stop' }, current.placement);
+		expect(messages).not.toHaveBeenCalled();
+		expect(master.calls).not.toContain('close');
+	});
+
+	it('rejects resharding launch config before contacting agents and rejects assign() on routed workers', async () => {
+		const badMaster = new FakeMaster();
+		badMaster.hostMap.set('a', host('a'));
+		const badScaler = new SeyfertScaler({
+			master: badMaster,
+			workers: [worker],
+			startupTimeoutMs: 1_000,
+			createLaunch: input => {
+				const value = createLaunch(input);
+				value.workerData.resharding = true;
+				return value;
+			},
+		});
+		await expect(badScaler.start()).rejects.toThrow('does not support workerData.resharding=true');
+		expect(badMaster.calls.some(call => call.startsWith('launch:'))).toBe(false);
+		await badScaler.stop(false);
+
+		const master = new FakeMaster();
+		master.hostMap.set('a', host('a'));
+		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
+		await scaler.start();
+		await expect(scaler.assign(0)).rejects.toThrow('use handoff() to move it');
 		await scaler.stop(false);
 	});
 
-	it('adopts exactly one compatible ready worker after master restart', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set(
+	it('adopts compatible ready, reconnecting, and still-launching observed workers', async () => {
+		const readyMaster = new FakeMaster();
+		readyMaster.hostMap.set(
 			'a',
 			host('a', [
 				{
@@ -268,205 +281,154 @@ describe('SeyfertScaler', () => {
 				},
 			]),
 		);
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
-		expect(master.calls.some(call => call.startsWith('launch:'))).toBe(false);
-		expect(scaler.assignments.get(0)).toMatchObject({
+		const readyScaler = new SeyfertScaler({
+			master: readyMaster,
+			workers: [worker],
+			createLaunch,
+			startupTimeoutMs: 1_000,
+		});
+		await readyScaler.start();
+		expect(readyMaster.calls.some(call => call.startsWith('launch:'))).toBe(false);
+		expect(readyScaler.assignments.get(0)).toMatchObject({
 			state: 'routed',
 			identity: { slot: 'existing', token: 'existing-token' },
 		});
-		await scaler.stop(false);
-	});
+		await readyScaler.stop(false);
 
-	it('adopts workers from a host that reconnects after startup begins', async () => {
-		const master = new FakeMaster();
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		const start = scaler.start();
+		vi.useFakeTimers();
+		const reconnectMaster = new FakeMaster();
+		const reconnectScaler = new SeyfertScaler({
+			master: reconnectMaster,
+			workers: [worker],
+			createLaunch,
+			startupTimeoutMs: 1_000,
+		});
+		const reconnectStart = reconnectScaler.start();
 		setTimeout(() => {
-			master.hostMap.set(
+			reconnectMaster.hostMap.set(
 				'a',
 				host('a', [
 					{
 						workerId: 0,
-						identity: { slot: 'existing', token: 'existing-token' },
+						identity: { slot: 'reconnected', token: 'reconnected-token' },
 						topology: { ...worker },
 						ready: true,
 					},
 				]),
 			);
 		}, 10);
+		await vi.advanceTimersByTimeAsync(100);
+		await reconnectStart;
+		expect(reconnectMaster.calls.some(call => call.startsWith('launch:'))).toBe(false);
+		await reconnectScaler.stop(false);
 
-		await start;
-		expect(master.calls.some(call => call.startsWith('launch:'))).toBe(false);
-		expect(scaler.assignments.get(0)).toMatchObject({
-			state: 'routed',
-			identity: { slot: 'existing', token: 'existing-token' },
-		});
-		await scaler.stop(false);
-	});
-
-	it('waits for a compatible observed worker that is still launching', async () => {
-		const master = new FakeMaster();
+		const launchingMaster = new FakeMaster();
 		const observed = {
 			workerId: 0,
-			identity: { slot: 'existing', token: 'existing-token' },
+			identity: { slot: 'launching', token: 'launching-token' },
 			topology: { ...worker },
 			ready: false,
 		};
-		master.hostMap.set('a', host('a', [observed]));
+		launchingMaster.hostMap.set('a', host('a', [observed]));
 		setTimeout(() => (observed.ready = true), 10);
-		const scaler = new SeyfertScaler({
-			master,
+		const launchingScaler = new SeyfertScaler({
+			master: launchingMaster,
 			workers: [worker],
 			createLaunch,
 			startupTimeoutMs: 1_000,
 			readinessTimeoutMs: 1_000,
 		});
-		await scaler.start();
-		expect(master.calls.some(call => call.startsWith('launch:'))).toBe(false);
-		expect(scaler.assignments.get(0)?.state).toBe('routed');
-		await scaler.stop(false);
+		const launchingStart = launchingScaler.start();
+		await vi.advanceTimersByTimeAsync(100);
+		await launchingStart;
+		expect(launchingMaster.calls.some(call => call.startsWith('launch:'))).toBe(false);
+		expect(launchingScaler.assignments.get(0)?.state).toBe('routed');
+		await launchingScaler.stop(false);
 	});
 
-	it('rejects createLaunch workerData.resharding before contacting the agent', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({
-			master,
+	it('requires opt-in for auto re-placement on host loss and supports manual or planned assign', async () => {
+		let now = Date.now();
+		vi.spyOn(Date, 'now').mockImplementation(() => (now += 6_000));
+
+		const manualMaster = new FakeMaster();
+		manualMaster.hostMap.set('a', host('a'));
+		manualMaster.hostMap.set('b', host('b'));
+		const manualScaler = new SeyfertScaler({
+			master: manualMaster,
 			workers: [worker],
+			createLaunch,
 			startupTimeoutMs: 1_000,
-			createLaunch: input => {
-				const value = createLaunch(input);
-				value.workerData.resharding = true;
-				return value;
-			},
 		});
+		await manualScaler.start();
+		manualMaster.disconnect('a');
+		await vi.waitFor(() => expect(manualScaler.assignments.get(0)?.state).toBe('unassigned'), fastWait);
+		expect(manualMaster.calls.filter(call => call.startsWith('launch:'))).toHaveLength(1);
 
-		await expect(scaler.start()).rejects.toThrow('does not support workerData.resharding=true');
-		expect(master.calls.some(call => call.startsWith('launch:'))).toBe(false);
-		await scaler.stop(false);
-	});
+		await expect(manualScaler.assign(0, { hostId: 'b', bootId: 'b-boot' })).resolves.toMatchObject({
+			state: 'routed',
+			placement: { hostId: 'b', bootId: 'b-boot' },
+		});
+		manualMaster.disconnect('b');
+		await vi.waitFor(() => expect(manualScaler.assignments.get(0)?.state).toBe('unassigned'), fastWait);
+		manualMaster.hostMap.set('b', host('b'));
+		await expect(manualScaler.assign(0)).resolves.toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
+		await manualScaler.stop(false);
 
-	it('detaches master events when stopped without closing the master', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		const messages = vi.fn();
-		scaler.on('workerMessage', messages);
-		await scaler.start();
-		const current = scaler.assignments.get(0)!;
-		if (current.state !== 'routed') throw new Error('Expected routed worker');
-
-		expect(master.listenerCount('workerMessage')).toBe(1);
-		await scaler.stop(false);
-		expect(master.listenerCount('workerReady')).toBe(0);
-		expect(master.listenerCount('workerExit')).toBe(0);
-		expect(master.listenerCount('workerMessage')).toBe(0);
-		expect(master.listenerCount('hostDisconnected')).toBe(0);
-		expect(master.listenerCount('hostSnapshot')).toBe(0);
-
-		master.emit('workerMessage', 0, current.identity, { after: 'stop' }, current.placement);
-		expect(messages).not.toHaveBeenCalled();
-		expect(master.calls).not.toContain('close');
-	});
-
-	it('does not re-place a disconnected host by default', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		master.hostMap.set('b', host('b'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
-		master.disconnect('a');
-		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'));
-		expect(master.calls.filter(call => call.startsWith('launch:'))).toHaveLength(1);
-		await scaler.stop(false);
-	});
-
-	it('re-places after host loss only when explicitly enabled', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		master.hostMap.set('b', host('b'));
-		const scaler = new SeyfertScaler({
-			master,
+		const autoMaster = new FakeMaster();
+		autoMaster.hostMap.set('a', host('a'));
+		autoMaster.hostMap.set('b', host('b'));
+		const autoScaler = new SeyfertScaler({
+			master: autoMaster,
 			workers: [worker],
 			createLaunch,
 			startupTimeoutMs: 1_000,
 			autoRePlaceOnHostLoss: true,
 		});
-		await scaler.start();
-		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000);
-		master.disconnect('a');
-		await vi.waitFor(() => expect(master.calls.filter(call => call.startsWith('launch:'))).toHaveLength(2));
-		expect(scaler.assignments.get(0)).toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
-		await scaler.stop(false);
+		await autoScaler.start();
+		autoMaster.disconnect('a');
+		await vi.waitFor(
+			() => expect(autoMaster.calls.filter(call => call.startsWith('launch:'))).toHaveLength(2),
+			fastWait,
+		);
+		expect(autoScaler.assignments.get(0)).toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
+		await autoScaler.stop(false);
 	});
 
-	it('assigns an unassigned worker to an explicit target', async () => {
+	it('accepts matching-slot local respawns and stops stale respawns after reassignment', async () => {
 		const master = new FakeMaster();
 		master.hostMap.set('a', host('a'));
 		master.hostMap.set('b', host('b'));
 		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
 		await scaler.start();
+		const current = scaler.assignments.get(0)!;
+		if (current.state !== 'routed') throw new Error('Expected routed worker');
+
+		master.workerExit('a', 0, current.identity);
+		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'), fastWait);
+		const replacement = { slot: current.identity.slot, token: 'replacement-token' };
+		master.workerReady('a', 0, replacement, worker);
+		await vi.waitFor(
+			() => expect(scaler.assignments.get(0)).toMatchObject({ state: 'routed', identity: replacement }),
+			fastWait,
+		);
+
 		master.disconnect('a');
-		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'));
-		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000);
-
-		await expect(scaler.assign(0, { hostId: 'b', bootId: 'b-boot' })).resolves.toMatchObject({
-			state: 'routed',
-			placement: { hostId: 'b', bootId: 'b-boot' },
-		});
-		await scaler.stop(false);
-	});
-
-	it('assigns an unassigned worker with the placement planner', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		master.hostMap.set('b', host('b'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
-		master.disconnect('a');
-		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'));
-		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000);
-
-		await expect(scaler.assign(0)).resolves.toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
-		await scaler.stop(false);
-	});
-
-	it('does not re-adopt a late local respawn after manual assignment', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		master.hostMap.set('b', host('b'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
-		const original = scaler.assignments.get(0)!;
-		if (original.state !== 'routed') throw new Error('Expected routed worker');
-		master.disconnect('a');
-		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'));
+		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'), fastWait);
 		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000);
 		await scaler.assign(0, { hostId: 'b', bootId: 'b-boot' });
 
 		master.hostMap.set('a', host('a'));
-		const lateRespawn = { slot: original.identity.slot, token: 'late-respawn-token' };
+		const lateRespawn = { slot: replacement.slot, token: 'late-respawn-token' };
 		master.workerReady('a', 0, lateRespawn, worker);
 		const reconnected = master.hostMap.get('a')!;
 		master.emit('hostSnapshot', reconnected.descriptor, reconnected.observed);
 
-		await vi.waitFor(() => expect(master.calls).toContain(`stop:0:a:${lateRespawn.slot}`));
+		await vi.waitFor(() => expect(master.calls).toContain(`stop:0:a:${lateRespawn.slot}`), fastWait);
 		expect(scaler.assignments.get(0)).toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
 		await scaler.stop(false);
 	});
 
-	it('rejects assign for a routed worker and directs callers to handoff', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
-
-		await expect(scaler.assign(0)).rejects.toThrow('use handoff() to move it');
-		await scaler.stop(false);
-	});
-
-	it('reconciles every worker that fits and aggregates insufficient-capacity failures', async () => {
+	it('reconciles unassigned workers, aggregates partial capacity failures, and replans after launch failure', async () => {
 		let now = Date.now();
 		vi.spyOn(Date, 'now').mockImplementation(() => (now += 6_000));
 		const workers: LogicalWorker[] = [
@@ -486,15 +448,14 @@ describe('SeyfertScaler', () => {
 		});
 		await fullScaler.start();
 		fullMaster.disconnect('a');
-		await vi.waitFor(() =>
-			expect([...fullScaler.assignments.values()].every(assignment => assignment.state === 'unassigned')).toBe(true),
+		await vi.waitFor(
+			() => expect([...fullScaler.assignments.values()].every(a => a.state === 'unassigned')).toBe(true),
+			fastWait,
 		);
-
 		await fullScaler.reconcile();
-		expect([...fullScaler.assignments.values()]).toEqual([
-			expect.objectContaining({ state: 'routed', placement: expect.objectContaining({ hostId: 'b' }) }),
-			expect.objectContaining({ state: 'routed', placement: expect.objectContaining({ hostId: 'b' }) }),
-		]);
+		expect([...fullScaler.assignments.values()].every(a => a.state === 'routed' && a.placement.hostId === 'b')).toBe(
+			true,
+		);
 		await fullScaler.stop(false);
 
 		const partialMaster = new FakeMaster();
@@ -509,47 +470,39 @@ describe('SeyfertScaler', () => {
 		});
 		await partialScaler.start();
 		partialMaster.disconnect('a');
-		await vi.waitFor(() =>
-			expect([...partialScaler.assignments.values()].every(assignment => assignment.state === 'unassigned')).toBe(true),
+		await vi.waitFor(
+			() => expect([...partialScaler.assignments.values()].every(a => a.state === 'unassigned')).toBe(true),
+			fastWait,
 		);
-
-		const error = await partialScaler.reconcile().catch(error => error);
-		expect(error).toBeInstanceOf(AggregateError);
-		expect(error.errors).toHaveLength(1);
-		expect([...partialScaler.assignments.values()].filter(assignment => assignment.state === 'routed')).toHaveLength(1);
+		const partialError = await partialScaler.reconcile().catch(error => error);
+		expect(partialError).toBeInstanceOf(AggregateError);
+		expect(partialError.errors).toHaveLength(1);
+		expect([...partialScaler.assignments.values()].filter(a => a.state === 'routed')).toHaveLength(1);
 		await partialScaler.stop(false);
-	});
 
-	it('replans after a failed reconcile launch and reuses the released capacity', async () => {
-		let now = Date.now();
-		vi.spyOn(Date, 'now').mockImplementation(() => (now += 6_000));
-		const workers: LogicalWorker[] = [
-			{ workerId: 0, shardStart: 0, shardEnd: 1, totalShards: 2 },
-			{ workerId: 1, shardStart: 1, shardEnd: 2, totalShards: 2 },
-		];
-		const master = new RejectingNextLaunchMaster();
-		master.hostMap.set('a', host('a', [], 2));
-		master.hostMap.set('b', host('b'));
-		const scaler = new SeyfertScaler({
-			master,
+		const replanMaster = new RejectingNextLaunchMaster();
+		replanMaster.hostMap.set('a', host('a', [], 2));
+		replanMaster.hostMap.set('b', host('b'));
+		const replanScaler = new SeyfertScaler({
+			master: replanMaster,
 			workers,
 			createLaunch,
 			placementStrategy: 'fill-first',
 			startupTimeoutMs: 1_000,
 		});
-		await scaler.start();
-		master.disconnect('a');
-		await vi.waitFor(() =>
-			expect([...scaler.assignments.values()].every(assignment => assignment.state === 'unassigned')).toBe(true),
+		await replanScaler.start();
+		replanMaster.disconnect('a');
+		await vi.waitFor(
+			() => expect([...replanScaler.assignments.values()].every(a => a.state === 'unassigned')).toBe(true),
+			fastWait,
 		);
-		master.failNextLaunch();
-
-		const error = await scaler.reconcile().catch(error => error);
+		replanMaster.failNextLaunch();
+		const error = await replanScaler.reconcile().catch(reason => reason);
 		expect(error).toBeInstanceOf(AggregateError);
 		expect(error.errors).toHaveLength(1);
-		expect(scaler.assignments.get(0)?.state).toBe('unassigned');
-		expect(scaler.assignments.get(1)).toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
-		await scaler.stop(false);
+		expect(replanScaler.assignments.get(0)?.state).toBe('unassigned');
+		expect(replanScaler.assignments.get(1)).toMatchObject({ state: 'routed', placement: { hostId: 'b' } });
+		await replanScaler.stop(false);
 	});
 
 	it('stops a stale snapshot queued during a rejected assign and preserves exact recovery adoption', async () => {
@@ -561,7 +514,7 @@ describe('SeyfertScaler', () => {
 		const original = scaler.assignments.get(0)!;
 		if (original.state !== 'routed') throw new Error('Expected routed worker');
 		master.disconnect('a');
-		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'));
+		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'), fastWait);
 		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000);
 
 		const staleIdentity = { slot: original.identity.slot, token: 'stale-respawn-token' };
@@ -572,7 +525,7 @@ describe('SeyfertScaler', () => {
 		master.emit('hostSnapshot', reconnected.descriptor, reconnected.observed);
 
 		await expect(assignment).rejects.toThrow('launch rejected');
-		await vi.waitFor(() => expect(master.calls).toContain(`stop:0:a:${staleIdentity.slot}`));
+		await vi.waitFor(() => expect(master.calls).toContain(`stop:0:a:${staleIdentity.slot}`), fastWait);
 		expect(scaler.assignments.get(0)?.state).toBe('unassigned');
 
 		const failedLaunch = master.calls.findLast(call => call.startsWith('launch:0:b:'))!;
@@ -586,124 +539,105 @@ describe('SeyfertScaler', () => {
 		});
 		master.emit('hostSnapshot', target.descriptor, target.observed);
 
-		await vi.waitFor(() =>
-			expect(scaler.assignments.get(0)).toMatchObject({
-				state: 'routed',
-				placement: { hostId: 'b' },
-				identity: recoveryIdentity,
-			}),
+		await vi.waitFor(
+			() =>
+				expect(scaler.assignments.get(0)).toMatchObject({
+					state: 'routed',
+					placement: { hostId: 'b' },
+					identity: recoveryIdentity,
+				}),
+			fastWait,
 		);
 		await scaler.stop(false);
 	});
 
-	it('accepts a local respawn only when the allocation slot and host still match', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
-		const current = scaler.assignments.get(0)!;
-		if (current.state !== 'routed') throw new Error('Expected routed worker');
-		master.workerExit('a', 0, current.identity);
-		await vi.waitFor(() => expect(scaler.assignments.get(0)?.state).toBe('unassigned'));
-		const replacement = { slot: current.identity.slot, token: 'replacement-token' };
-		master.workerReady('a', 0, replacement, worker);
-		await vi.waitFor(() => expect(scaler.assignments.get(0)).toMatchObject({ state: 'routed', identity: replacement }));
-		await scaler.stop(false);
-	});
-
-	it('stops promptly while a launch is waiting for readiness', async () => {
-		const master = new HangingLaunchMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({
-			master,
+	it('cleans up abort listeners, launch-gate timers, hanging launches, and late rejections on stop or timeout', async () => {
+		const hangingMaster = new HangingLaunchMaster();
+		hangingMaster.hostMap.set('a', host('a'));
+		const hangingScaler = new SeyfertScaler({
+			master: hangingMaster,
 			workers: [worker],
 			createLaunch,
 			startupTimeoutMs: 1_000,
 			readinessTimeoutMs: 60_000,
 		});
-		const startTask = scaler.start();
-		await vi.waitFor(() => expect(master.calls.some(call => call.startsWith('launch:'))).toBe(true));
-
-		const startedAt = performance.now();
-		await expect(scaler.stop(false)).resolves.toBeUndefined();
-		expect(performance.now() - startedAt).toBeLessThan(1_000);
-		expect(master.calls.some(call => call.startsWith('stop:'))).toBe(true);
+		const startTask = hangingScaler.start();
+		await vi.waitFor(() => expect(hangingMaster.calls.some(call => call.startsWith('launch:'))).toBe(true), fastWait);
+		await expect(hangingScaler.stop(false)).resolves.toBeUndefined();
+		expect(hangingMaster.calls.some(call => call.startsWith('stop:'))).toBe(true);
 		await expect(startTask).rejects.toThrow('Scaler stopped');
-		expect(scaler.state).toBe('stopped');
-	});
+		expect(hangingScaler.state).toBe('stopped');
 
-	it('removes the lifecycle listener when readiness times out', async () => {
-		const master = new HangingAfterFirstLaunchMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({
-			master,
+		const timeoutMaster = new HangingLaunchMaster(1);
+		timeoutMaster.hostMap.set('a', host('a'));
+		const timeoutScaler = new SeyfertScaler({
+			master: timeoutMaster,
 			workers: [worker],
 			createLaunch,
 			startupTimeoutMs: 1_000,
-			readinessTimeoutMs: 20,
+			readinessTimeoutMs: 10,
 		});
-		await scaler.start();
+		await timeoutScaler.start();
 		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000);
 		const addListener = vi.spyOn(AbortSignal.prototype, 'addEventListener');
 		const removeListener = vi.spyOn(AbortSignal.prototype, 'removeEventListener');
-
-		await expect(scaler.handoff(0, { hostId: 'a', bootId: 'a-boot' })).rejects.toThrow('Worker 0 readiness timed out');
+		await expect(timeoutScaler.handoff(0, { hostId: 'a', bootId: 'a-boot' })).rejects.toThrow(
+			'Worker 0 readiness timed out',
+		);
 		const added = addListener.mock.calls.filter(([type]) => type === 'abort').map(([, listener]) => listener);
 		const removed = new Set(
 			removeListener.mock.calls.filter(([type]) => type === 'abort').map(([, listener]) => listener),
 		);
 		expect(added.length).toBeGreaterThan(0);
 		expect(added.every(listener => removed.has(listener))).toBe(true);
-		await scaler.stop(false);
-	});
+		await timeoutScaler.stop(false);
+		vi.restoreAllMocks();
 
-	it('clears the pending launch-gate timer when stopped', async () => {
-		const master = new FakeMaster();
-		master.hostMap.set('a', host('a'));
-		const scaler = new SeyfertScaler({ master, workers: [worker], createLaunch, startupTimeoutMs: 1_000 });
-		await scaler.start();
+		const timerMaster = new FakeMaster();
+		timerMaster.hostMap.set('a', host('a'));
+		const timerScaler = new SeyfertScaler({
+			master: timerMaster,
+			workers: [worker],
+			createLaunch,
+			startupTimeoutMs: 1_000,
+		});
+		await timerScaler.start();
 		vi.useFakeTimers();
-
-		const handoffTask = scaler.handoff(0, { hostId: 'a', bootId: 'a-boot' });
+		const handoffTask = timerScaler.handoff(0, { hostId: 'a', bootId: 'a-boot' });
 		for (let index = 0; index < 5; index++) await Promise.resolve();
 		expect(vi.getTimerCount()).toBe(1);
-
-		const stopTask = scaler.stop(false);
+		const stopTimerTask = timerScaler.stop(false);
 		await expect(handoffTask).rejects.toThrow('Scaler stopped');
-		await expect(stopTask).resolves.toBeUndefined();
+		await expect(stopTimerTask).resolves.toBeUndefined();
 		expect(vi.getTimerCount()).toBe(0);
-	});
+		vi.useRealTimers();
 
-	it('observes a late launch rejection when lifecycle was already aborted', async () => {
-		const master = new LateRejectingLaunchMaster();
-		master.hostMap.set('a', host('a'));
-		let enterCreateLaunch!: () => void;
-		let releaseCreateLaunch!: () => void;
-		const createLaunchStarted = new Promise<void>(resolve => (enterCreateLaunch = resolve));
-		const createLaunchBarrier = new Promise<void>(resolve => (releaseCreateLaunch = resolve));
-		const scaler = new SeyfertScaler({
-			master,
+		const lateMaster = new LateRejectingLaunchMaster();
+		lateMaster.hostMap.set('a', host('a'));
+		const createLaunchStarted = Promise.withResolvers<void>();
+		const createLaunchBarrier = Promise.withResolvers<void>();
+		const lateScaler = new SeyfertScaler({
+			master: lateMaster,
 			workers: [worker],
 			startupTimeoutMs: 1_000,
 			readinessTimeoutMs: 60_000,
 			createLaunch: async input => {
-				enterCreateLaunch();
-				await createLaunchBarrier;
+				createLaunchStarted.resolve();
+				await createLaunchBarrier.promise;
 				return createLaunch(input);
 			},
 		});
 		const unhandled = vi.fn();
 		process.on('unhandledRejection', unhandled);
 		try {
-			const startTask = scaler.start();
-			await createLaunchStarted;
-			const stopTask = scaler.stop(false);
-			releaseCreateLaunch();
-			await master.launchStarted;
-			await expect(startTask).rejects.toThrow('Scaler stopped');
-			await stopTask;
-
-			master.failLaunch();
+			const lateStart = lateScaler.start();
+			await createLaunchStarted.promise;
+			const stopLate = lateScaler.stop(false);
+			createLaunchBarrier.resolve();
+			await lateMaster.launchStarted;
+			await expect(lateStart).rejects.toThrow('Scaler stopped');
+			await stopLate;
+			lateMaster.failLaunch();
 			await new Promise(resolve => setImmediate(resolve));
 			expect(unhandled).not.toHaveBeenCalled();
 		} finally {

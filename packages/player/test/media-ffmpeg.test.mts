@@ -86,10 +86,10 @@ describe('FFmpeg media backend', () => {
 		await backend.close();
 	});
 
-	test('reports a missing FFmpeg executable as a media failure', async () => {
-		const backend = createMediaBackend({ ffmpegPath: join(fixtureDirectory, 'missing-ffmpeg') });
+	test('reports missing FFmpeg executables and bounds diagnostic stderr from failed processes', async () => {
+		const missing = createMediaBackend({ ffmpegPath: join(fixtureDirectory, 'missing-ffmpeg') });
 		await expect(
-			backend.open(
+			missing.open(
 				{
 					kind: 'bytes',
 					data: createWav(),
@@ -105,12 +105,10 @@ describe('FFmpeg media backend', () => {
 				ffmpegPath: join(fixtureDirectory, 'missing-ffmpeg'),
 			},
 		});
-		await backend.close();
-	});
+		await missing.close();
 
-	test('bounds diagnostic stderr from a failed FFmpeg process', async () => {
-		const backend = createMediaBackend({ ffmpegPath: fakeFfmpegPath });
-		const resource = await backend.open(
+		const failing = createMediaBackend({ ffmpegPath: fakeFfmpegPath });
+		const resource = await failing.open(
 			{
 				kind: 'bytes',
 				data: createWav(),
@@ -126,7 +124,7 @@ describe('FFmpeg media backend', () => {
 		expect(typeof stderr).toBe('string');
 		expect(encoder.encode(stderr as string).byteLength).toBeLessThanOrEqual(16 * 1_024);
 		expect(stderr).toMatch(/stderr-tail-marker$/u);
-		await backend.close();
+		await failing.close();
 	});
 
 	test('cancels a running FFmpeg process and closes idempotently', async () => {

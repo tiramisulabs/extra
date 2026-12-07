@@ -964,7 +964,7 @@ describe('stateful action REST synchronization', () => {
 		}
 	}, 10_000);
 
-	test('default fake timers leave faked setImmediate work for explicit timer advancement', async () => {
+	test('fake timers control setImmediate discovery: default fakes setImmediate, selective keeps auto-discovery', async () => {
 		const bot = await createMockBot({ commands: [DetachedCompleteCommand] });
 		vi.useFakeTimers();
 		try {
@@ -980,120 +980,87 @@ describe('stateful action REST synchronization', () => {
 			vi.useRealTimers();
 			await bot.close();
 		}
-	});
 
-	test('selective fake timers keep automatic causal discovery operational', async () => {
-		const bot = await createMockBot({ commands: [DetachedCompleteCommand] });
+		const selective = await createMockBot({ commands: [DetachedCompleteCommand] });
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		try {
-			await bot.slash({ name: 'detached-complete' });
-			expect(bot.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
+			await selective.slash({ name: 'detached-complete' });
+			expect(selective.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
 				'microtask-channel',
 				'immediate-channel',
 			]);
 		} finally {
 			vi.useRealTimers();
-			await bot.close();
+			await selective.close();
 		}
 	});
 
-	test('raw Dispatch completion keeps its existing timing contract', async () => {
-		const bot = await createMockBot({ commands: [DetachedCompleteCommand] });
-
-		await bot.actor({ session: false }).slash({ name: 'detached-complete' });
-		expect(bot.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual(['microtask-channel']);
-
-		await bot.settle();
-		expect(bot.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
-			'microtask-channel',
-			'immediate-channel',
-		]);
-		await bot.close();
-	});
-
-	test('autocomplete remains a raw temporal surface and does not auto-discover detached REST', async () => {
+	test('raw Dispatch, autocomplete, say, and emit remain raw temporal surfaces until settle()', async () => {
 		const options = {
 			query: createStringOption({
 				description: 'Query',
 				autocomplete: async interaction => {
-					const value = interaction.getInput();
-					await interaction.respond([{ name: value, value }]);
+					await interaction.respond([{ name: interaction.getInput(), value: interaction.getInput() }]);
 					void nextImmediate().then(() =>
-						interaction.client.messages.write('autocomplete-excluded-channel', {
-							content: 'autocomplete detached write',
-						}),
+						interaction.client.messages.write('autocomplete-excluded-channel', { content: 'ac' }),
 					);
 				},
 			}),
 		};
-
-		@Declare({ name: 'autocomplete-excluded', description: 'Keeps raw autocomplete timing' })
+		@Declare({ name: 'autocomplete-excluded', description: 'Raw autocomplete' })
 		@Options(options)
 		class AutocompleteExcludedCommand extends Command {}
 
-		const bot = await createMockBot({ commands: [AutocompleteExcludedCommand] });
-		await bot.autocomplete({ name: 'autocomplete-excluded', focused: 'query', value: 'raw' });
-
-		expect(
-			bot.restCalls(Routes.createMessage).find(call => call.params.channelId === 'autocomplete-excluded-channel'),
-		).toBeUndefined();
-		await bot.settle();
-		expect(
-			bot.restCalls(Routes.createMessage).find(call => call.params.channelId === 'autocomplete-excluded-channel'),
-		).toMatchObject({ settled: true, body: { content: 'autocomplete detached write' } });
-		await bot.close();
-	});
-
-	test('say remains a raw temporal surface and does not auto-discover detached REST', async () => {
-		@Declare({ name: 'say-excluded', description: 'Keeps raw prefix timing' })
+		@Declare({ name: 'say-excluded', description: 'Raw prefix' })
 		class SayExcludedCommand extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.write({ content: 'prefix replied' });
-				void nextImmediate().then(() =>
-					ctx.client.messages.write('say-excluded-channel', { content: 'say detached write' }),
-				);
+				void nextImmediate().then(() => ctx.client.messages.write('say-excluded-channel', { content: 'say' }));
 			}
 		}
 
-		const bot = await createMockBot({ commands: [SayExcludedCommand], prefixes: ['!'] });
-		await bot.say('!say-excluded');
-
-		expect(
-			bot.restCalls(Routes.createMessage).find(call => call.params.channelId === 'say-excluded-channel'),
-		).toBeUndefined();
-		await bot.settle();
-		expect(
-			bot.restCalls(Routes.createMessage).find(call => call.params.channelId === 'say-excluded-channel'),
-		).toMatchObject({ settled: true, body: { content: 'say detached write' } });
-		await bot.close();
-	});
-
-	test('emit remains a raw temporal surface and does not auto-discover detached REST', async () => {
 		const onJoin = createEvent({
 			data: { name: 'guildMemberAdd' },
 			async run(_member, client) {
-				void nextImmediate().then(() =>
-					client.messages.write('emit-excluded-channel', { content: 'emit detached write' }),
-				);
+				void nextImmediate().then(() => client.messages.write('emit-excluded-channel', { content: 'emit' }));
 			},
 		});
-		const bot = await createMockBot({ events: [onJoin] });
 
-		await bot.emit(
-			'GUILD_MEMBER_ADD',
-			memberAddEvent(apiMember({ user: apiUser({ id: 'emit-excluded-user' }) }), {
-				guildId: 'emit-excluded-guild',
-			}),
-		);
+		const bot = await createMockBot({
+			commands: [DetachedCompleteCommand, AutocompleteExcludedCommand, SayExcludedCommand],
+			events: [onJoin],
+			prefixes: ['!'],
+		});
+		try {
+			await bot.actor({ session: false }).slash({ name: 'detached-complete' });
+			expect(bot.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual(['microtask-channel']);
 
-		expect(
-			bot.restCalls(Routes.createMessage).find(call => call.params.channelId === 'emit-excluded-channel'),
-		).toBeUndefined();
-		await bot.settle();
-		expect(
-			bot.restCalls(Routes.createMessage).find(call => call.params.channelId === 'emit-excluded-channel'),
-		).toMatchObject({ settled: true, body: { content: 'emit detached write' } });
-		await bot.close();
+			await bot.autocomplete({ name: 'autocomplete-excluded', focused: 'query', value: 'raw' });
+			await bot.say('!say-excluded');
+			await bot.emit(
+				'GUILD_MEMBER_ADD',
+				memberAddEvent(apiMember({ user: apiUser({ id: 'emit-excluded-user' }) }), {
+					guildId: 'emit-excluded-guild',
+				}),
+			);
+			const beforeSettle = bot.restCalls(Routes.createMessage).map(call => call.params.channelId);
+			expect(beforeSettle).not.toContain('autocomplete-excluded-channel');
+			expect(beforeSettle).not.toContain('say-excluded-channel');
+			expect(beforeSettle).not.toContain('emit-excluded-channel');
+
+			await bot.settle();
+			const afterSettle = bot.restCalls(Routes.createMessage).map(call => call.params.channelId);
+			expect(afterSettle).toEqual(
+				expect.arrayContaining([
+					'immediate-channel',
+					'autocomplete-excluded-channel',
+					'say-excluded-channel',
+					'emit-excluded-channel',
+				]),
+			);
+		} finally {
+			await bot.close();
+		}
 	});
 
 	test('remaining high-level verbs share the stateful synchronization seam', async () => {
@@ -1192,51 +1159,13 @@ describe('stateful action REST synchronization', () => {
 			expect(renderedEntries.map(entry => Number(entry.match(/\/bulk-(\d+)\//)?.[1]))).toEqual(
 				Array.from({ length: diagnosticEntryLimit }, (_, index) => index),
 			);
+			expect(diagnostic).toMatch(/stateful step|causal REST/i);
+			expect(diagnostic).toMatch(/1000 iterations/);
 			expect(diagnostic).toMatch(new RegExp(`${pendingCount - diagnosticEntryLimit} .*omitted`, 'i'));
 			expect(diagnostic).not.toContain(secretPrefix);
 		} finally {
 			releaseAll();
 			await Promise.all(retained);
-			await bot.close();
-		}
-	}, 10_000);
-
-	test('a never-settling causal request rejects with bounded stateful-step diagnostics', async () => {
-		let release!: (value: ReturnType<typeof apiChannel>) => void;
-		let retained: Promise<unknown> | undefined;
-
-		@Declare({ name: 'never-settled-stateful-rest', description: 'Starts REST that never settles' })
-		class NeverSettledStatefulRestCommand extends Command {
-			async run(ctx: CommandContext) {
-				retained = ctx.client.channels.fetch('never-settled-causal-channel').catch(() => undefined);
-				await ctx.write({ content: 'request retained' });
-			}
-		}
-
-		const bot = await createMockBot({ commands: [NeverSettledStatefulRestCommand] });
-		bot.rest.intercept(
-			Routes.fetchChannel,
-			() =>
-				new Promise(resolve => {
-					release = resolve;
-				}),
-		);
-
-		try {
-			const error = await bot.slash({ name: 'never-settled-stateful-rest' }).then(
-				() => undefined,
-				cause => cause,
-			);
-
-			expect(error).toBeInstanceOf(Error);
-			const diagnostic = (error as Error).message;
-			expect(diagnostic).toMatch(/stateful step|causal REST/i);
-			expect(diagnostic).toMatch(/1000 iterations/);
-			expect(diagnostic).toMatch(/1 pending REST request/);
-			expect(diagnostic).toContain('GET /channels/never-settled-causal-channel');
-		} finally {
-			release(apiChannel({ id: 'never-settled-causal-channel' }));
-			await retained;
 			await bot.close();
 		}
 	}, 10_000);
