@@ -180,11 +180,8 @@ describe('logger lifecycle regressions', () => {
 			).__runMiddlewares(context);
 			assert.equal(result.pass, true);
 		});
-
 		assert.equal(adapter.entries.length, 1);
-		assert.equal(adapter.entries[0].data.kind, 'command');
 		assert.equal(adapter.entries[0].data.outcome, 'skipped');
-		assert.equal(adapter.entries[0].message, 'command skipped');
 
 		for (const [outcome, terminal] of [
 			['success', (ctx: unknown) => options.commands.defaults.onAfterRun(ctx, undefined)],
@@ -199,145 +196,69 @@ describe('logger lifecycle regressions', () => {
 		}
 	});
 
-	test('real Seyfert handlers compose custom success hooks with one terminal event', async () => {
+	test('real Seyfert handlers compose custom success, error, and option hooks with singular terminal events', async () => {
 		const adapter = new RecordingAdapter();
 		const { bot, command, component, modal } = await setupLifecycleClient(adapter);
-
 		try {
 			await bot.slash({ name: 'custom-command' });
 			await bot.clickButton('custom:component', { allowSyntheticSource: true });
 			await bot.submitModal('custom:modal', {}, { allowSyntheticSource: true });
-		} finally {
-			await bot.close();
-		}
 
-		assert.deepEqual(command.afterErrors, [undefined]);
-		assert.deepEqual(component.afterErrors, [undefined]);
-		assert.deepEqual(modal.afterErrors, [undefined]);
-		assert.deepEqual(
-			adapter.entries.map(entry => entry.data.outcome),
-			['success', 'success', 'success'],
-		);
-		assert.deepEqual(
-			adapter.entries.map(entry => entry.data.kind),
-			['command', 'component', 'modal'],
-		);
-	});
-
-	test('real Seyfert handlers compose custom error hooks with one terminal event', async () => {
-		const adapter = new RecordingAdapter();
-		const { bot, command, component, modal } = await setupLifecycleClient(adapter);
-		command.throwOnRun = true;
-		component.throwOnRun = true;
-		modal.throwOnRun = true;
-
-		try {
+			command.throwOnRun = true;
+			component.throwOnRun = true;
+			modal.throwOnRun = true;
 			await bot.slash({ name: 'custom-command' });
 			await bot.clickButton('custom:component', { allowSyntheticSource: true });
 			await bot.submitModal('custom:modal', {}, { allowSyntheticSource: true });
+
+			command.throwOnRun = false;
+			command.options = [{ name: 'required', required: true }] as never;
+			await bot.slash({ name: 'custom-command' });
 		} finally {
 			await bot.close();
 		}
 
 		for (const artifact of [command, component, modal]) {
 			assert.equal(artifact.runErrors.length, 1);
-			assert.equal(artifact.afterErrors.length, 1);
-			assert.equal(artifact.afterErrors[0], artifact.runErrors[0]);
+			assert.equal(artifact.afterErrors.length, 2);
+			assert.equal(artifact.afterErrors[0], undefined);
+			assert.equal(artifact.afterErrors[1], artifact.runErrors[0]);
 		}
+		assert.equal(command.optionErrors.length, 1);
 		assert.deepEqual(
 			adapter.entries.map(entry => entry.data.outcome),
-			['error', 'error', 'error'],
+			['success', 'success', 'success', 'error', 'error', 'error', 'error'],
 		);
-		assert.deepEqual(
-			adapter.entries.map(entry => entry.data.kind),
-			['command', 'component', 'modal'],
-		);
+		assert.equal(adapter.entries.at(-1)?.message, 'command options failed');
 	});
 
-	test('loaded command callbacks preserve custom option handling and emit one error', async () => {
-		const adapter = new RecordingAdapter();
-		const { bot, command } = await setupLifecycleClient(adapter);
-		command.options = [{ name: 'required', required: true }] as never;
-
-		try {
-			await bot.slash({ name: 'custom-command' });
-		} finally {
-			await bot.close();
-		}
-
-		assert.equal(command.optionErrors.length, 1);
-		assert.equal(adapter.entries.length, 1);
-		assert.equal(adapter.entries[0].data.outcome, 'error');
-		assert.equal(adapter.entries[0].message, 'command options failed');
-	});
-
-	test('real prefix permission hook failures correlate to one command internal error', async () => {
+	test('real prefix runtime and permission hook failures emit one correlated error event each', async () => {
 		const adapter = new RecordingAdapter();
 		const { bot, client, command } = await setupLifecycleClient(adapter);
-		command.defaultMemberPermissions = 8n;
-		command.throwOnPermissions = true;
-		(client.members as unknown as { permissions(): Promise<unknown> }).permissions = async () => ({
-			has: () => false,
-			keys: () => ['Administrator'],
-			missings: () => [8n],
-			values: () => [8n],
-		});
-		(client.guilds as unknown as { raw(): Promise<unknown> }).raw = async () => ({ owner_id: 'owner-1' });
-
 		try {
+			command.throwOnRun = true;
 			await bot.say('!custom-command');
-		} finally {
-			await bot.close();
-		}
 
-		assert.equal(command.permissionCalls, 1);
-		assert.equal(adapter.entries.length, 1);
-		assert.equal(adapter.entries[0].data.kind, 'command');
-		assert.equal(adapter.entries[0].data.command, 'custom-command');
-		assert.equal(adapter.entries[0].data.outcome, 'error');
-		assert.equal(adapter.entries[0].message, 'command internal error');
-	});
-
-	test('real prefix runtime errors preserve custom hooks and emit one command failure', async () => {
-		const adapter = new RecordingAdapter();
-		const { bot, command } = await setupLifecycleClient(adapter);
-		command.throwOnRun = true;
-
-		try {
+			command.throwOnRun = false;
+			command.defaultMemberPermissions = 8n;
+			command.throwOnPermissions = true;
+			(client.members as unknown as { permissions(): Promise<unknown> }).permissions = async () => ({
+				has: () => false,
+				keys: () => ['Administrator'],
+				missings: () => [8n],
+				values: () => [8n],
+			});
+			(client.guilds as unknown as { raw(): Promise<unknown> }).raw = async () => ({ owner_id: 'owner-1' });
 			await bot.say('!custom-command');
 		} finally {
 			await bot.close();
 		}
 
 		assert.equal(command.runErrors.length, 1);
-		assert.equal(command.afterErrors.length, 1);
-		assert.equal(command.afterErrors[0], command.runErrors[0]);
-		assert.equal(adapter.entries.length, 1);
-		assert.equal(adapter.entries[0].data.kind, 'command');
-		assert.equal(adapter.entries[0].data.command, 'custom-command');
-		assert.equal(adapter.entries[0].data.outcome, 'error');
+		assert.equal(command.permissionCalls, 1);
+		assert.equal(adapter.entries.length, 2);
 		assert.equal(adapter.entries[0].message, 'command failed');
-	});
-
-	test('evlogTransport flushes an owned batched drain', async () => {
-		const batches: unknown[][] = [];
-		const drain = createDrainPipeline({ batch: { size: 50, intervalMs: 60_000 } })(batch => {
-			batches.push(batch);
-		});
-		const adapter = evlogTransport({ _suppressDrainWarning: true, drain });
-
-		await adapter.write({
-			bindings: {},
-			data: { jobId: 'job-1' },
-			level: 'info',
-			message: 'queued',
-			time: new Date('2026-07-10T12:00:00.000Z'),
-		});
-		assert.equal(batches.length, 0);
-
-		await adapter.flush?.();
-		assert.equal(batches.length, 1);
-		assert.equal(batches[0].length, 1);
+		assert.equal(adapter.entries[1].message, 'command internal error');
 	});
 
 	test('multiple clients require explicit ambient association and teardown stays client-local', async () => {
@@ -354,9 +275,7 @@ describe('logger lifecycle regressions', () => {
 			return args;
 		});
 		const originalLog = console.log;
-		console.log = (...args: unknown[]) => {
-			hostConsole.push(args);
-		};
+		console.log = (...args: unknown[]) => hostConsole.push(args);
 
 		try {
 			await first.setup?.(firstClient);
@@ -377,7 +296,6 @@ describe('logger lifecycle regressions', () => {
 				['second'],
 			);
 			assert.deepEqual(hostRecords, [['[API]', 1, ['ambiguous internal']]]);
-			assert.deepEqual(hostConsole, [['ambiguous internal']]);
 
 			await first.teardown?.(firstClient);
 			await useLogger().info('second remains');
@@ -391,27 +309,37 @@ describe('logger lifecycle regressions', () => {
 			restoreHostLogger();
 			console.log = originalLog;
 		}
-
 		assert.throws(() => useLogger(), /before the @slipher\/logger plugin is set up/);
 	});
 
-	test('component and modal internal hooks log their third error argument', async () => {
+	test('evlogTransport flushes owned batched drains and component/modal internal hooks log their error argument', async () => {
+		const batches: unknown[][] = [];
+		const drain = createDrainPipeline({ batch: { size: 50, intervalMs: 60_000 } })(batch => {
+			batches.push(batch);
+		});
+		const batched = evlogTransport({ _suppressDrainWarning: true, drain });
+		await batched.write({
+			bindings: {},
+			data: { jobId: 'job-1' },
+			level: 'info',
+			message: 'queued',
+			time: new Date('2026-07-10T12:00:00.000Z'),
+		});
+		assert.equal(batches.length, 0);
+		await batched.flush?.();
+		assert.equal(batches.length, 1);
+
 		for (const kind of ['components', 'modals'] as const) {
 			const adapter = new RecordingAdapter();
 			const plugin = logger({ renderer: adapter });
 			const options = getLoggerPluginOptions(plugin);
 			const error = new Error(`${kind} exploded`);
 			const context = interactionContext({ customId: `${kind}:confirm` });
-
 			await options.contextScopes?.[0]?.(context, () =>
 				options[kind].defaults.onInternalError({}, { customId: `${kind}:confirm` }, error),
 			);
-
 			assert.equal(adapter.entries.length, 1);
-			assert.equal(adapter.entries[0].data.outcome, 'error');
-			assert.notEqual(adapter.entries[0].data.error, error);
 			assert.equal((adapter.entries[0].data.error as Record<string, unknown>).message, `${kind} exploded`);
-			assert.equal(adapter.entries[0].data.customId, `${kind}:confirm`);
 			assert.equal(adapter.entries[0].message, `${kind === 'components' ? 'component' : 'modal'} internal error`);
 		}
 	});

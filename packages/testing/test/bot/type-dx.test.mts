@@ -232,80 +232,6 @@ class LooseUserMenu extends ContextMenuCommand {
 	}
 }
 
-describe('type DX: S23 unified MemberInput', () => {
-	test('apiMember() is accepted as a dispatcher member: with no cast', async () => {
-		const bot = await createMockBot({ commands: [ReportUser] });
-		// S23: a full ApiMember (the return of apiMember) is assignable to the dispatcher `member` field.
-		const result = await bot.userMenu({
-			name: 'Report User',
-			member: apiMember({ roles: ['r1'] }),
-			target: apiUser({ username: 'spammer' }),
-		});
-		expect(result.content).toBe('Reported spammer');
-		await bot.close();
-	});
-
-	test('apiMember() is accepted as targetMember: with no cast', async () => {
-		const bot = await createMockBot({ commands: [ReportUser] });
-		const result = await bot.userMenu({
-			name: 'Report User',
-			target: apiUser({ id: 't-1', username: 'spammer' }),
-			targetMember: apiMember({ roles: ['vip'], permissions: '8' }),
-		});
-		expect(result.target.member?.permissions).toBe('8');
-		expect(result.target.member?.roles).toContain('vip');
-		await bot.close();
-	});
-
-	test('apiMember() is accepted by actor({ member }) with no cast', async () => {
-		const bot = await createMockBot({ commands: [ReportUser] });
-		const actor = bot.actor({ member: apiMember({ user: apiUser({ id: 'a-1' }) }) });
-		const result = await actor.userMenu({ name: 'Report User', target: apiUser({ username: 'spammer' }) });
-		expect(result.content).toBe('Reported spammer');
-		await bot.close();
-	});
-
-	test('the loose options bag still works alongside the full member', async () => {
-		const bot = await createMockBot({ commands: [ReportUser] });
-		const result = await bot.userMenu({
-			name: 'Report User',
-			member: { roles: ['r1'], nick: 'mod' },
-			target: apiUser({ username: 'spammer' }),
-		});
-		expect(result.content).toBe('Reported spammer');
-		await bot.close();
-	});
-});
-
-describe('type DX: S24 declared factory interfaces', () => {
-	test('richUser exposes both camelCase and snake_case intentionally', () => {
-		const user = richUser({ username: 'socram', globalName: 'Socram' });
-		expect(user.globalName).toBe('Socram');
-		expect(user.global_name).toBe('Socram');
-		// Both fields are part of the declared interface; neither read is a type error.
-		expectAssignable<string | null>(user.globalName);
-		expectAssignable<string | null>(user.global_name);
-	});
-
-	test('richMember exposes joinedAt and joined_at from the declared shape', () => {
-		const member = richMember({ joinedAt: '2026-06-14T00:00:00.000Z' });
-		expect(member.joinedAt).toBe('2026-06-14T00:00:00.000Z');
-		expect(member.joined_at).toBe('2026-06-14T00:00:00.000Z');
-	});
-
-	test('richUser type does not leak fields outside the declared contract', () => {
-		const user = richUser();
-		// @ts-expect-error `nick` is a member field, never part of the declared RichUser contract.
-		void user.nick;
-		// @ts-expect-error `preferred_locale` is a guild field, never part of RichUser.
-		void user.preferred_locale;
-	});
-});
-
-// A seeded world is structuredCloned into the client cache, so a payload slot may not hold a rich* fixture —
-// the fixtures carry methods and structuredClone refuses functions. The api* payload types say so themselves
-// now (PlainPayload), which is what turns the seeding guard from the primary defence into a backstop.
-// Compile-time only: the rejected calls would still MUTATE the world if they ran, so this is never invoked.
 function assertPayloadBranding(world: WorldBuilder, guildId: string): void {
 	// @ts-expect-error richUser carries methods; a seeded world is structuredCloned, so it takes apiUser.
 	world.registerMember(guildId, { user: richUser({ id: 'plain-payload-user' }) });
@@ -324,11 +250,98 @@ function assertPayloadBranding(world: WorldBuilder, guildId: string): void {
 }
 void assertPayloadBranding;
 
-describe('type DX: a rich* fixture cannot stand in for an api* payload', () => {
-	test('a raw wire literal and the payload factory both still satisfy a seeding slot', async () => {
+function assertTypeContracts(bot: MockBot): void {
+	const user = richUser();
+	// @ts-expect-error `nick` is a member field, never part of the declared RichUser contract.
+	void user.nick;
+	// @ts-expect-error `preferred_locale` is a guild field, never part of RichUser.
+	void user.preferred_locale;
+
+	void (bot.world.query.reaction({ channelId: 'c', messageId: 'm', emoji: '👍' })?.users ?? []);
+	void bot.world.query.rawMessage({ channelId: 'c', id: 'm' });
+	void bot.world.snapshot();
+	// @ts-expect-error addReaction is an @internal mutator, absent from the public bot.world type.
+	bot.world.addReaction;
+	// @ts-expect-error patchMember is an @internal mutator, absent from the public bot.world type.
+	bot.world.patchMember;
+	// @ts-expect-error setChannelOverwrite is an @internal mutator, absent from the public type.
+	bot.world.setChannelOverwrite;
+	// @ts-expect-error addOriginalResponse is an @internal mutator, absent from the public type.
+	bot.world.addOriginalResponse;
+
+	expectAssignable<Dispatch<UserMenuResult>>(
+		bot.actor({ session: false }).menu(ReportUser, { target: apiUser({ username: 'spammer' }) }),
+	);
+	const strictTarget: TargetFor<typeof ReportUser> = apiUser();
+	expectAssignable<ApiUser>(strictTarget);
+	// @ts-expect-error a strict User TargetFor rejects an ApiMessage.
+	const wrongTarget: TargetFor<typeof ReportUser> = apiMessage();
+	void wrongTarget;
+
+	const looseMsg: TargetFor<typeof LooseUserMenu> = apiMessage();
+	const looseUser: TargetFor<typeof LooseUserMenu> = apiUser();
+	expectAssignable<ApiUser | ApiMessage>(looseMsg);
+	expectAssignable<ApiUser | ApiMessage>(looseUser);
+	const probeLoose = (r: MenuResultFor<typeof LooseUserMenu>) => r.target?.kind;
+	void probeLoose;
+}
+void assertTypeContracts;
+
+describe('type DX runtime & inference contracts', () => {
+	test('apiMember() and loose member options work across dispatchers and actors without casts', async () => {
+		const bot = await createMockBot({ commands: [ReportUser] });
+		try {
+			const r1 = await bot.userMenu({
+				name: 'Report User',
+				member: apiMember({ roles: ['r1'] }),
+				target: apiUser({ username: 'spammer' }),
+			});
+			expect(r1.content).toBe('Reported spammer');
+
+			const r2 = await bot.userMenu({
+				name: 'Report User',
+				target: apiUser({ id: 't-1', username: 'spammer' }),
+				targetMember: apiMember({ roles: ['vip'], permissions: '8' }),
+			});
+			expect(r2.target.member?.permissions).toBe('8');
+			expect(r2.target.member?.roles).toContain('vip');
+
+			const actor = bot.actor({ member: apiMember({ user: apiUser({ id: 'a-1' }) }) });
+			expect((await actor.userMenu({ name: 'Report User', target: apiUser({ username: 'spammer' }) })).content).toBe(
+				'Reported spammer',
+			);
+
+			expect(
+				(
+					await bot.userMenu({
+						name: 'Report User',
+						member: { roles: ['r1'], nick: 'mod' },
+						target: apiUser({ username: 'spammer' }),
+					})
+				).content,
+			).toBe('Reported spammer');
+		} finally {
+			await bot.close();
+		}
+	});
+
+	test('richUser/richMember expose declared camelCase/snake_case fields and option encoding accepts fixtures', async () => {
+		const user = richUser({ username: 'socram', globalName: 'Socram' });
+		expect(user.globalName).toBe('Socram');
+		expect(user.global_name).toBe('Socram');
+		expectAssignable<string | null>(user.globalName);
+		expectAssignable<string | null>(user.global_name);
+
+		const member = richMember({ joinedAt: '2026-06-14T00:00:00.000Z' });
+		expect(member.joinedAt).toBe('2026-06-14T00:00:00.000Z');
+		expect(member.joined_at).toBe('2026-06-14T00:00:00.000Z');
+
+		expect(userOption(richUser({ id: 'encoded-user' })).value).toBe('encoded-user');
+		expect(channelOption(richChannel({ id: 'encoded-channel' })).value).toBe('encoded-channel');
+		expect(mentionableOption(richUser({ id: 'encoded-mentionable' })).value).toBe('encoded-mentionable');
+
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'plain-payload-guild' });
-		// Branding rejects behaviour, not provenance: an object literal typed ApiUser needs no factory and no cast.
 		const raw: ApiUser = {
 			id: 'plain-payload-raw',
 			username: 'raw',
@@ -339,110 +352,41 @@ describe('type DX: a rich* fixture cannot stand in for an api* payload', () => {
 		};
 		world.registerMember(guild.id, { user: raw });
 		world.registerMember(guild.id, { user: apiUser({ id: 'plain-payload-api' }) });
-
 		await using seeded = await createMockBot({ world });
 		expect(seeded.world.query.member({ guildId: guild.id, userId: 'plain-payload-raw' })).toBeDefined();
 		expect(seeded.world.query.member({ guildId: guild.id, userId: 'plain-payload-api' })).toBeDefined();
 	});
 
-	test('encoding an entity into resolved option data still takes a fixture', () => {
-		// Resolved option data is encoded, never cloned, and the rich* fixtures carry the wire fields for exactly
-		// this. Branding the payloads must not cost that: these are the calls S24's snake_case contract is for.
-		expect(userOption(richUser({ id: 'encoded-user' })).value).toBe('encoded-user');
-		expect(channelOption(richChannel({ id: 'encoded-channel' })).value).toBe('encoded-channel');
-		expect(mentionableOption(richUser({ id: 'encoded-mentionable' })).value).toBe('encoded-mentionable');
-	});
-});
+	test('menu<C> narrows as-const targets strictly and degrades gracefully without as-const', async () => {
+		const bot = await createMockBot({ commands: [ReportUser, LooseUserMenu] });
+		try {
+			const strictResult = await bot.menu(ReportUser, { target: apiUser({ username: 'spammer' }) });
+			const username: string = strictResult.target.user.username;
+			expect(username).toBe('spammer');
 
-describe('type DX: public bot.world is a read-only surface', () => {
-	test('@internal mutators are NOT part of the public bot.world type', async () => {
-		const bot = await createMockBot();
-		// Read methods are part of the public WorldStateReader and compile.
-		void (bot.world.query.reaction({ channelId: 'c', messageId: 'm', emoji: '👍' })?.users ?? []);
-		void bot.world.query.rawMessage({ channelId: 'c', id: 'm' });
-		void bot.world.snapshot();
-		// @ts-expect-error addReaction is an @internal mutator, absent from the public bot.world type.
-		bot.world.addReaction;
-		// @ts-expect-error patchMember is an @internal mutator, absent from the public bot.world type.
-		bot.world.patchMember;
-		// @ts-expect-error setChannelOverwrite is an @internal mutator, absent from the public type.
-		bot.world.setChannelOverwrite;
-		// @ts-expect-error addOriginalResponse is an @internal mutator, absent from the public type.
-		bot.world.addOriginalResponse;
-		await bot.close();
-	});
-});
-
-describe('type DX: S20 menu<C> as-const target discrimination', () => {
-	test('as-const class gives a strict, non-optional result.target.user', async () => {
-		const bot = await createMockBot({ commands: [ReportUser] });
-		const result = await bot.menu(ReportUser, { target: apiUser({ username: 'spammer' }) });
-		// as-const ReportUser → UserMenuResult: target is present, target.user is ApiUser (no `?.`).
-		const username: string = result.target.user.username;
-		expect(username).toBe('spammer');
-		await bot.close();
+			const looseResult = await bot.menu(LooseUserMenu, { target: apiUser({ username: 'spammer' }) });
+			expect(looseResult.target?.user?.username).toBe('spammer');
+		} finally {
+			await bot.close();
+		}
 	});
 
-	test('raw menu keeps the class-narrowed result type', () => {
-		const probe = (bot: MockBot) => {
-			expectAssignable<Dispatch<UserMenuResult>>(
-				bot.actor({ session: false }).menu(ReportUser, { target: apiUser({ username: 'spammer' }) }),
-			);
-		};
-		void probe;
-	});
-
-	test('as-const TargetFor narrows to the exact target type', () => {
-		// ReportUser declares `type = ApplicationCommandType.User as const` → TargetFor is exactly ApiUser.
-		const target: TargetFor<typeof ReportUser> = apiUser();
-		expectAssignable<ApiUser>(target);
-		// @ts-expect-error a strict User TargetFor rejects an ApiMessage.
-		const wrong: TargetFor<typeof ReportUser> = apiMessage();
-		void wrong;
-	});
-
-	test('non-as-const class degrades gracefully without a compile error', async () => {
-		const bot = await createMockBot({ commands: [LooseUserMenu] });
-		// LooseUserMenu omits `as const`: TargetFor widens to ApiUser | ApiMessage, MenuResultFor → DispatchResult.
-		// This must compile (graceful degradation), not error. target is optional on the degraded result.
-		const result = await bot.menu(LooseUserMenu, { target: apiUser({ username: 'spammer' }) });
-		expect(result.target?.user?.username).toBe('spammer');
-		await bot.close();
-	});
-
-	test('non-as-const TargetFor/MenuResultFor degrade to the graceful unions', () => {
-		// Without `as const`, the target accepts either kind and the result is the base DispatchResult.
-		const target: TargetFor<typeof LooseUserMenu> = apiMessage();
-		expectAssignable<ApiUser | ApiMessage>(target);
-		const targetUser: TargetFor<typeof LooseUserMenu> = apiUser();
-		expectAssignable<ApiUser | ApiMessage>(targetUser);
-		type Result = MenuResultFor<typeof LooseUserMenu>;
-		// Degraded result keeps `target` optional (DispatchResult), so it needs optional chaining.
-		const probe = (r: Result) => r.target?.kind;
-		void probe;
-	});
-});
-
-describe('actor() session overload', () => {
-	test('a literal picks a side and a non-literal returns the union to narrow', async () => {
+	test('actor({ session }) picks a side for literals and returns a union for boolean', async () => {
 		const bot = await createMockBot({});
-		// A `boolean` cannot pick a side. It used to fall through to Actor silently, and the mistake only
-		// surfaced later as "Dispatch methods missing from a Promise", pointing at the chain not the flag.
-		const session: boolean = Math.round(0) === 0;
-
-		const dispatcher: Dispatcher = bot.actor({ session: false });
-		const actor: Actor = bot.actor({});
-		const either: Actor | Dispatcher = bot.actor({ session });
-		// @ts-expect-error a non-literal session must not silently resolve to Actor
-		const wrong: Actor = bot.actor({ session });
-
-		expect([dispatcher, actor, either, wrong].every(Boolean)).toBe(true);
-		await bot.close();
+		try {
+			const session: boolean = Math.round(0) === 0;
+			const dispatcher: Dispatcher = bot.actor({ session: false });
+			const actor: Actor = bot.actor({});
+			const either: Actor | Dispatcher = bot.actor({ session });
+			// @ts-expect-error a non-literal session must not silently resolve to Actor
+			const wrong: Actor = bot.actor({ session });
+			expect([dispatcher, actor, either, wrong].every(Boolean)).toBe(true);
+		} finally {
+			await bot.close();
+		}
 	});
-});
 
-describe('rich fixtures satisfy the package own option inference', () => {
-	test('a rich fixture is assignable where seyfert resolves that entity', async () => {
+	test('rich fixtures satisfy option inference on mockCommandContext', () => {
 		const opts = {
 			where: createChannelOption({ description: 'c' }),
 			who: createUserOption({ description: 'u' }),
@@ -456,8 +400,6 @@ describe('rich fixtures satisfy the package own option inference', () => {
 			}
 		}
 
-		// Each of these was a compile error: RichUser lacked `skuId` on avatarDecorationData, and the loosened
-		// option type was shallow, so a RichMember's `user` still demanded the full seyfert User.
 		mockCommandContext(RichOpts, { options: { someone: richUser({ id: 'u' }) } });
 		mockCommandContext(RichOpts, { options: { someone: richMember({ user: richUser({ id: 'u' }) }) } });
 		mockCommandContext(RichOpts, { options: { where: richChannel({ id: 'c' }) } });

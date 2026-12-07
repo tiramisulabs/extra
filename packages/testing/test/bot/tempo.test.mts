@@ -16,16 +16,13 @@ declare module 'seyfert' {
 }
 
 describe('actors and dispatch tempo', () => {
-	@Declare({
-		name: 'actor-ban',
-		description: 'Needs actor ban permission',
-		defaultMemberPermissions: ['BanMembers'],
-	})
+	@Declare({ name: 'actor-ban', description: 'Needs actor ban permission', defaultMemberPermissions: ['BanMembers'] })
 	class ActorBanCommand extends Command {
 		async onPermissionsFail(ctx: CommandContext) {
 			await ctx.editOrReply({ content: 'blocked' });
 		}
 		async run(ctx: CommandContext) {
+			await ctx.client.messages.write(ctx.channelId, { content: 'side' });
 			await ctx.write({ content: `ok:${ctx.author.id}:${ctx.channelId}` });
 		}
 	}
@@ -41,86 +38,54 @@ describe('actors and dispatch tempo', () => {
 
 	class OnlyFooButton extends ComponentCommand {
 		componentType = 'Button' as const;
-		filter(ctx: ComponentContext) {
-			return ctx.customId === 'foo';
-		}
+		customId = 'foo';
 		async run(ctx: ComponentContext) {
 			await ctx.write({ content: 'foo' });
 		}
 	}
 
-	@Declare({ name: 'route-write', description: 'Writes a channel message via REST' })
-	class RouteWriteCommand extends Command {
-		async run(ctx: CommandContext) {
-			await ctx.client.messages.write('route-channel', { content: 'side' });
-		}
-	}
-
-	test('until() surfaces a rejecting dispatch error instead of a misleading timeout', async () => {
-		const bot = await createMockBot({ components: [OnlyFooButton] });
-
-		// The dispatch executor rejects (no component handler matches "nomatch"); without surfacing that
-		// rejection, until() would otherwise wait for its control timeout and report a generic timeout error.
-		await expect(
-			bot.actor({ session: false }).clickButton('nomatch', { allowSyntheticSource: true }).until(Routes.createMessage),
-		).rejects.toThrow(/no handler matched customId "nomatch"/);
-		await bot.close();
-	});
-
-	test('restCalls exposes the populated response after a stateful step', async () => {
-		const bot = await createMockBot({ commands: [RouteWriteCommand] });
-		await bot.slash({ name: 'route-write' });
-
-		const [write] = bot.restCalls(Routes.createMessage);
-		expect((write.response as { id?: string }).id).toBeDefined();
-		await bot.close();
-	});
-
-	test('actor binds a seeded member identity across dispatchers', async () => {
+	test('actor binds seeded member identity across dispatchers and restCalls exposes populated responses', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'actor-guild' });
 		const modRole = world.registerRole(guild.id, { id: 'actor-mod', permissions: ['BanMembers'] });
-		const aliceMember = world.registerMember(guild.id, {
-			user: apiUser({ id: 'alice' }),
-			roles: [modRole.id],
-		});
+		const aliceMember = world.registerMember(guild.id, { user: apiUser({ id: 'alice' }), roles: [modRole.id] });
 		const bobMember = world.registerMember(guild.id, { user: apiUser({ id: 'bob' }) });
 		const channel = world.registerChannel(guild.id, { id: 'actor-channel' });
 
-		const bot = await createMockBot({ commands: [ActorBanCommand], world });
+		await using bot = await createMockBot({ commands: [ActorBanCommand], world });
 		const alice = bot.actor({ member: aliceMember });
 		const bob = bot.actor({ member: bobMember });
 
 		await expect(alice.slash({ name: 'actor-ban' })).resolves.toMatchObject({
 			content: `ok:${aliceMember.user.id}:${channel.id}`,
 		});
+		expect((bot.restCalls(Routes.createMessage)[0]?.response as { id?: string } | undefined)?.id).toBeDefined();
 		await expect(bob.slash({ name: 'actor-ban' })).resolves.toMatchObject({ content: 'blocked' });
-		await bot.close();
 	});
 
-	test('await alone runs the whole dispatch', async () => {
-		const bot = await createMockBot({ commands: [SlowBanCommand] });
-		const result = await bot.slash({ name: 'slowban' });
-		expect(result.content).toBe('logged');
-		expect(result.messages).toMatchObject([{ content: 'banned' }, { content: 'logged' }]);
-		expect(result.followups).toMatchObject([{ content: 'logged' }]);
-		await bot.close();
+	test('await runs full dispatch, until() suspends and chains checkpoints, and rejecting dispatches surface immediately', async () => {
+		await using bot = await createMockBot({ commands: [SlowBanCommand], components: [OnlyFooButton] });
+
+		const full = await bot.slash({ name: 'slowban' });
+		expect(full.content).toBe('logged');
+		expect(full.messages).toMatchObject([{ content: 'banned' }, { content: 'logged' }]);
+		expect(full.followups).toMatchObject([{ content: 'logged' }]);
+
+		const raw = bot.actor({ session: false });
+		const stepped = raw.slash({ name: 'slowban' });
+		const ban = await stepped.until(Routes.ban);
+		expect(ban.response).toBeUndefined();
+		expect(bot.rest.matchRouteParams(Routes.ban, ban)).toMatchObject({ guildId: '1', userId: '42' });
+		const log = await stepped.until(Routes.followup);
+		expect(log.body).toMatchObject({ content: 'logged' });
+		expect((await stepped).content).toBe('logged');
+
+		await expect(
+			raw.clickButton('nomatch', { allowSyntheticSource: true }).until(Routes.createMessage),
+		).rejects.toThrow(/no handler matched customId "nomatch"/);
 	});
 
-	test('until suspends the command at a matching call', async () => {
-		const bot = await createMockBot({ commands: [SlowBanCommand] });
-		const dispatch = bot.actor({ session: false }).slash({ name: 'slowban' });
-
-		const inFlight = await dispatch.until(Routes.ban);
-		expect(inFlight.response).toBeUndefined();
-		expect(bot.rest.matchRouteParams(Routes.ban, inFlight)).toMatchObject({ guildId: '1', userId: '42' });
-
-		const result = await dispatch;
-		expect(result.content).toBe('logged');
-		await bot.close();
-	});
-
-	test('the gate holds the dispatch until release, not just until the wait resolves', async () => {
+	test('the until() gate holds the dispatch until release, not just until the wait resolves', async () => {
 		@Declare({ name: 'spam', description: 'posts three messages back to back' })
 		class SpamCommand extends Command {
 			async run(ctx: CommandContext) {
@@ -130,60 +95,39 @@ describe('actors and dispatch tempo', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [SpamCommand] });
+		await using bot = await createMockBot({ commands: [SpamCommand] });
 		const dispatch = bot.actor({ session: false }).slash({ name: 'spam' });
 
 		const hit = await dispatch.until(Routes.createMessage);
-		// README's guarantee for a resolved until(): the call started, the response is still undefined.
-		// A handler with no slow await between its calls is what makes this observable — the gate used to
-		// open on the microtask that settled the wait, so the rest of the handler ran anyway.
 		expect(hit.settled).toBe(false);
 		expect(hit.response).toBeUndefined();
 		expect(bot.restCalls(Routes.createMessage)).toHaveLength(1);
 
-		// Still parked several macrotasks later, with nothing released.
-		for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setTimeout(resolve, 0));
+		for (let turn = 0; turn < 2; turn++) await new Promise(resolve => setImmediate(resolve));
 		expect(bot.restCalls(Routes.createMessage)).toHaveLength(1);
 
 		await dispatch;
 		expect(bot.restCalls(Routes.createMessage)).toHaveLength(3);
-		await bot.close();
 	});
 
-	test('checkpoints chain and advance between matching calls', async () => {
-		const bot = await createMockBot({ commands: [SlowBanCommand] });
-		const dispatch = bot.actor({ session: false }).slash({ name: 'slowban' });
-
-		const ban = await dispatch.until(Routes.ban);
-		expect(ban.response).toBeUndefined();
-		const log = await dispatch.until(Routes.followup);
-		expect(log.body).toMatchObject({ content: 'logged' });
-
-		const result = await dispatch;
-		expect(result.content).toBe('logged');
-		expect(result.followups).toMatchObject([{ content: 'logged' }]);
-		await bot.close();
-	});
-
-	test('a dispatch is lazy until awaited or stepped', async () => {
+	test('unawaited raw dispatches stay lazy and warn on close, while async disposal closes cleanly', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-		const bot = await createMockBot({ commands: [SlowBanCommand] });
-		bot.actor({ session: false }).slash({ name: 'slowban' });
+		try {
+			const bot = await createMockBot({ commands: [SlowBanCommand] });
+			bot.actor({ session: false }).slash({ name: 'slowban' });
+			await new Promise(resolve => setImmediate(resolve));
+			expect(bot.rest.actions).toHaveLength(0);
+			await bot.close();
+			expect(warn).toHaveBeenCalledWith(expect.stringContaining('dispatch(es) were created but never awaited'));
 
-		await new Promise(resolve => setImmediate(resolve));
-		expect(bot.rest.actions).toHaveLength(0);
-		await bot.close();
-		expect(warn).toHaveBeenCalledWith(expect.stringContaining('dispatch(es) were created but never awaited'));
-		warn.mockRestore();
-	});
-
-	test('async disposal closes the bot', async () => {
-		const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-		{
-			await using bot = await createMockBot({ commands: [GreetCommand] });
-			expect(bot.defaultUser.id).toBe(TEST_USER_ID);
+			warn.mockClear();
+			{
+				await using cleanBot = await createMockBot({ commands: [GreetCommand] });
+				expect(cleanBot.defaultUser.id).toBe(TEST_USER_ID);
+			}
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
 		}
-		expect(warn).not.toHaveBeenCalled();
-		warn.mockRestore();
 	});
 });

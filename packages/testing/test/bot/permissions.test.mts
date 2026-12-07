@@ -20,30 +20,20 @@ declare module 'seyfert' {
 	}
 }
 
-describe('permission helpers', () => {
-	test('permissionBits normalizes named permissions and rejects unknown names', () => {
+describe('permissions', () => {
+	test('permissionBits, combineRolePermissions, and computeChannelPermissions follow Discord rules', () => {
 		expect(permissionBits(['BanMembers', 'KickMembers'])).toBe(
 			(PermissionFlagsBits.BanMembers | PermissionFlagsBits.KickMembers).toString(),
 		);
 		expect(() => permissionBits(['NotRealPermission' as keyof typeof PermissionFlagsBits])).toThrow(/Valid names/);
-	});
-
-	test('combineRolePermissions ORs role bitfields', () => {
 		expect(
 			combineRolePermissions([
+				{},
 				{ permissions: permissionBits(['BanMembers']) },
 				{ permissions: permissionBits(['KickMembers']) },
 			]),
 		).toBe((PermissionFlagsBits.BanMembers | PermissionFlagsBits.KickMembers).toString());
-	});
 
-	test('combineRolePermissions treats missing permissions as an empty bitfield', () => {
-		expect(combineRolePermissions([{}, { permissions: permissionBits(['BanMembers']) }])).toBe(
-			PermissionFlagsBits.BanMembers.toString(),
-		);
-	});
-
-	test('computeChannelPermissions follows owner, admin, overwrite, and timeout rules', () => {
 		const guild = { id: 'guild', owner_id: 'owner' };
 		const everyone = {
 			id: guild.id,
@@ -51,14 +41,9 @@ describe('permission helpers', () => {
 		};
 		const mod = { id: 'mod', permissions: permissionBits(['BanMembers', 'KickMembers']) };
 
-		expect(
-			computeChannelPermissions({
-				guild,
-				roles: [everyone, mod],
-				member: { userId: 'owner', roles: [] },
-			}),
-		).toBe(ALL_PERMISSIONS.toString());
-
+		expect(computeChannelPermissions({ guild, roles: [everyone, mod], member: { userId: 'owner', roles: [] } })).toBe(
+			ALL_PERMISSIONS.toString(),
+		);
 		expect(
 			computeChannelPermissions({
 				guild,
@@ -66,7 +51,6 @@ describe('permission helpers', () => {
 				member: { userId: 'admin-user', roles: ['admin'] },
 			}),
 		).toBe(ALL_PERMISSIONS.toString());
-
 		expect(
 			computeChannelPermissions({
 				guild,
@@ -80,7 +64,6 @@ describe('permission helpers', () => {
 				},
 			}),
 		).toBe(permissionBits(['ViewChannel', 'ReadMessageHistory', 'SendMessages', 'BanMembers', 'KickMembers']));
-
 		expect(
 			computeChannelPermissions({
 				guild,
@@ -94,15 +77,9 @@ describe('permission helpers', () => {
 				},
 			}),
 		).toBe(permissionBits(['ViewChannel', 'ReadMessageHistory', 'KickMembers']));
-
 		expect(() =>
-			computeChannelPermissions({
-				guild,
-				roles: [mod],
-				member: { userId: 'member', roles: [mod.id] },
-			}),
+			computeChannelPermissions({ guild, roles: [mod], member: { userId: 'member', roles: [mod.id] } }),
 		).toThrow(/@everyone role/);
-
 		expect(
 			computeChannelPermissions({
 				guild,
@@ -114,7 +91,6 @@ describe('permission helpers', () => {
 				},
 			}),
 		).toBe(permissionBits(['ViewChannel', 'ReadMessageHistory']));
-
 		expect(
 			computeChannelPermissions({
 				guild,
@@ -123,14 +99,14 @@ describe('permission helpers', () => {
 			}),
 		).toBe(permissionBits(['ViewChannel', 'ReadMessageHistory', 'SendMessages', 'BanMembers', 'KickMembers']));
 	});
-});
 
-describe('permission emulation', () => {
-	test('fires bot and member permission failure hooks from payload bitfields', async () => {
+	test('emulates bot/member permission hooks, non-admin defaults, overrides, and memberRoles', async () => {
 		let botRun = false;
 		let memberRun = false;
+		const banRole = apiRole({ id: 'ban-role', permissions: permissionBits(['BanMembers']) });
+		const plainRole = { id: 'plain-role', name: 'Plain Role' };
 
-		@Declare({ name: 'needs-bot-ban', description: 'Needs bot ban permission', botPermissions: ['BanMembers'] })
+		@Declare({ name: 'needs-bot-ban', description: 'Needs bot ban', botPermissions: ['BanMembers'] })
 		class NeedsBotBan extends Command {
 			async onBotPermissionsFail(ctx: CommandContext) {
 				await ctx.editOrReply({ content: 'missing bot perms' });
@@ -141,11 +117,7 @@ describe('permission emulation', () => {
 			}
 		}
 
-		@Declare({
-			name: 'needs-member-ban',
-			description: 'Needs member ban permission',
-			defaultMemberPermissions: ['BanMembers'],
-		})
+		@Declare({ name: 'needs-member-ban', description: 'Needs member ban', defaultMemberPermissions: ['BanMembers'] })
 		class NeedsMemberBan extends Command {
 			async onPermissionsFail(ctx: CommandContext) {
 				await ctx.editOrReply({ content: 'missing member perms' });
@@ -156,148 +128,57 @@ describe('permission emulation', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [NeedsBotBan, NeedsMemberBan] });
-		await expect(bot.slash({ name: 'needs-bot-ban', permissions: [] })).resolves.toMatchObject({
-			content: 'missing bot perms',
-		});
-		await expect(bot.slash({ name: 'needs-member-ban', memberPermissions: [] })).resolves.toMatchObject({
-			content: 'missing member perms',
-		});
-		expect(botRun).toBe(false);
-		expect(memberRun).toBe(false);
-		await bot.close();
-	});
-
-	test('memberRoles grant permissions and populate the payload member roles', async () => {
-		const banRole = apiRole({ id: 'ban-role', permissions: permissionBits(['BanMembers']) });
-
-		@Declare({
-			name: 'member-role-pass',
-			description: 'Needs member role permission',
-			defaultMemberPermissions: ['BanMembers'],
-		})
-		class MemberRolePass extends Command {
-			async onPermissionsFail(ctx: CommandContext) {
-				await ctx.editOrReply({ content: 'missing member perms' });
-			}
-			async run(ctx: CommandContext) {
-				await ctx.write({ content: 'member ok' });
-			}
-		}
-
-		const payload = chatInputInteraction({ name: 'member-role-pass', memberRoles: [banRole] });
-		expect(payload.member?.roles).toContain(banRole.id);
-		const bot = await createMockBot({ commands: [MemberRolePass] });
-		const result = await bot.slash({ name: 'member-role-pass', memberRoles: [banRole] });
-		expect(result.content).toBe('member ok');
-		await bot.close();
-	});
-
-	test('memberRoles accepts minimal role objects with default permissions', async () => {
-		const plainRole = { id: 'plain-role', name: 'Plain Role' };
-
-		@Declare({ name: 'minimal-member-role', description: 'Reads the invoking member roles' })
+		@Declare({ name: 'minimal-member-role', description: 'Reads invoking member roles' })
 		class MinimalMemberRole extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.write({ content: ctx.member?.roles.keys.includes(plainRole.id) ? 'role present' : 'role missing' });
 			}
 		}
 
-		const payload = chatInputInteraction({ name: 'minimal-member-role', memberRoles: [plainRole] });
-		expect(payload.member?.roles).toContain(plainRole.id);
-		expect(payload.member?.permissions).toBe('0');
-
-		const bot = await createMockBot({ commands: [MinimalMemberRole] });
-		const result = await bot.slash({ name: 'minimal-member-role', memberRoles: [plainRole] });
-		expect(result.content).toBe('role present');
-		await bot.close();
-	});
-
-	test('command dispatch exposes seeded member role objects through ctx.member.roles.list()', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'command-role-list-guild' });
-		const role = world.registerRole(guild.id, { id: 'command-role-list-role', name: 'Command Role' });
-		const member = world.registerMember(guild.id, {
-			user: apiUser({ id: 'command-role-list-user' }),
-			roles: [role.id],
+		expect(chatInputInteraction({ name: 'needs-member-ban', memberRoles: [banRole] }).member?.roles).toContain(
+			banRole.id,
+		);
+		expect(chatInputInteraction({ name: 'minimal-member-role', memberRoles: [plainRole] }).member).toMatchObject({
+			roles: [plainRole.id],
+			permissions: '0',
 		});
-		const channel = world.registerChannel(guild.id);
 
-		@Declare({ name: 'list-member-roles', description: 'Lists member roles' })
-		class ListMemberRoles extends Command {
-			async run(ctx: CommandContext) {
-				const roles = await ctx.member!.roles.list();
-				await ctx.write({ content: roles.map(entry => entry.id).join(',') });
-			}
+		await using bot = await createMockBot({ commands: [NeedsBotBan, NeedsMemberBan, MinimalMemberRole] });
+		await expect(bot.slash({ name: 'needs-bot-ban', permissions: [] })).resolves.toMatchObject({
+			content: 'missing bot perms',
+		});
+		await expect(bot.slash({ name: 'needs-member-ban' })).resolves.toMatchObject({ content: 'missing member perms' });
+		expect(botRun).toBe(false);
+		expect(memberRun).toBe(false);
+
+		for (const extra of [
+			{ memberPermissions: ALL_PERMISSIONS },
+			{ memberPermissions: 'all' as const },
+			{ memberPermissions: ['BanMembers'] as ['BanMembers'] },
+			{ memberRoles: [banRole] },
+		]) {
+			memberRun = false;
+			await expect(bot.slash({ name: 'needs-member-ban', ...extra })).resolves.toMatchObject({ content: 'member ok' });
+			expect(memberRun).toBe(true);
 		}
-
-		const bot = await createMockBot({ commands: [ListMemberRoles], world });
-		const result = await bot.slash({ name: 'list-member-roles', guildId: guild.id, channel, user: member.user });
-		expect(result.content?.split(',')).toContain(role.id);
-		await bot.close();
+		await expect(bot.slash({ name: 'minimal-member-role', memberRoles: [plainRole] })).resolves.toMatchObject({
+			content: 'role present',
+		});
 	});
 
-	test('computes member permissions from world roles and channel overwrites', async () => {
-		@Declare({
-			name: 'world-member-ban',
-			description: 'Needs computed member ban permission',
-			defaultMemberPermissions: ['BanMembers'],
-		})
+	test('computes member/app permissions from world roles and overwrites and exposes ctx.member.roles.list()', async () => {
+		@Declare({ name: 'world-member-ban', description: 'Needs member ban', defaultMemberPermissions: ['BanMembers'] })
 		class WorldMemberBan extends Command {
 			async onPermissionsFail(ctx: CommandContext) {
 				await ctx.editOrReply({ content: 'missing member perms' });
 			}
 			async run(ctx: CommandContext) {
-				await ctx.write({ content: 'member ok' });
+				const roles = await ctx.member!.roles.list();
+				await ctx.write({ content: `member ok:${roles.map(r => r.id).join(',')}` });
 			}
 		}
 
-		const world = mockWorld();
-		const guild = world.registerGuild({
-			id: 'world-guild',
-			ownerId: 'owner-user',
-			everyonePermissions: ['SendMessages'],
-		});
-		const banRole = world.registerRole(guild.id, { id: 'ban-role', permissions: ['BanMembers'], position: 1 });
-		const member = world.registerMember(guild.id, { user: apiUser({ id: 'member-user' }), roles: [banRole.id] });
-		const owner = world.registerMember(guild.id, { user: apiUser({ id: guild.owner_id }) });
-		const plain = world.registerChannel(guild.id, { id: 'plain-channel' });
-		const denied = world.registerChannel(guild.id, {
-			id: 'denied-channel',
-			overwrites: [{ id: banRole.id, type: 'role', deny: ['BanMembers'] }],
-		});
-
-		const bot = await createMockBot({ commands: [WorldMemberBan], world });
-		await expect(
-			bot.slash({ name: 'world-member-ban', guildId: guild.id, channel: plain, user: member.user }),
-		).resolves.toMatchObject({ content: 'member ok' });
-		await expect(
-			bot.slash({ name: 'world-member-ban', guildId: guild.id, channel: denied, user: member.user }),
-		).resolves.toMatchObject({ content: 'missing member perms' });
-		await expect(
-			bot.slash({ name: 'world-member-ban', guildId: guild.id, channel: denied, user: owner.user }),
-		).resolves.toMatchObject({ content: 'member ok' });
-		await expect(
-			bot.slash({
-				name: 'world-member-ban',
-				guildId: guild.id,
-				channel: denied,
-				user: member.user,
-				memberPermissions: ['Administrator'],
-			}),
-		).resolves.toMatchObject({ content: 'member ok' });
-		await expect(bot.slash({ name: 'world-member-ban', guildId: 'missing-guild', user: member.user })).rejects.toThrow(
-			/Seeded guilds: world-guild/,
-		);
-		await bot.close();
-	});
-
-	test('computes app permissions from the seeded bot member', async () => {
-		@Declare({
-			name: 'world-bot-ban',
-			description: 'Needs computed bot ban permission',
-			botPermissions: ['BanMembers'],
-		})
+		@Declare({ name: 'world-bot-ban', description: 'Needs bot ban', botPermissions: ['BanMembers'] })
 		class WorldBotBan extends Command {
 			async onBotPermissionsFail(ctx: CommandContext) {
 				await ctx.editOrReply({ content: 'missing bot perms' });
@@ -308,58 +189,48 @@ describe('permission emulation', () => {
 		}
 
 		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'bot-perm-guild' });
+		const guild = world.registerGuild({
+			id: 'world-guild',
+			ownerId: 'owner-user',
+			everyonePermissions: ['SendMessages'],
+		});
+		const banRole = world.registerRole(guild.id, { id: 'ban-role', permissions: ['BanMembers'], position: 1 });
 		const weakRole = world.registerRole(guild.id, { id: 'weak-role', permissions: ['SendMessages'] });
-		const member = world.registerMember(guild.id, { user: apiUser({ id: 'actor-user' }) });
-		const channel = world.registerChannel(guild.id);
+		const member = world.registerMember(guild.id, { user: apiUser({ id: 'member-user' }), roles: [banRole.id] });
+		const owner = world.registerMember(guild.id, { user: apiUser({ id: guild.owner_id }) });
 		world.registerBotMember(guild.id, { roles: [weakRole.id] });
-		const bot = await createMockBot({ commands: [WorldBotBan], world });
-		const result = await bot.slash({ name: 'world-bot-ban', guildId: guild.id, channel, user: member.user });
-		expect(result.content).toBe('missing bot perms');
-		await bot.close();
-	});
-
-	test('invoking member defaults to a non-admin permission set', async () => {
-		let ran = false;
-
-		@Declare({
-			name: 'needs-ban-default',
-			description: 'Requires BanMembers',
-			defaultMemberPermissions: ['BanMembers'],
-		})
-		class NeedsBanDefault extends Command {
-			async onPermissionsFail(ctx: CommandContext) {
-				await ctx.editOrReply({ content: 'denied' });
-			}
-			async run(ctx: CommandContext) {
-				ran = true;
-				await ctx.write({ content: 'ran' });
-			}
-		}
-
-		const bot = await createMockBot({ commands: [NeedsBanDefault] });
-
-		await expect(bot.slash({ name: 'needs-ban-default' })).resolves.toMatchObject({ content: 'denied' });
-		expect(ran).toBe(false);
-
-		await expect(bot.slash({ name: 'needs-ban-default', memberPermissions: ALL_PERMISSIONS })).resolves.toMatchObject({
-			content: 'ran',
+		const plain = world.registerChannel(guild.id, { id: 'plain-channel' });
+		const denied = world.registerChannel(guild.id, {
+			id: 'denied-channel',
+			overwrites: [{ id: banRole.id, type: 'role', deny: ['BanMembers'] }],
 		});
-		expect(ran).toBe(true);
 
-		ran = false;
-		await expect(bot.slash({ name: 'needs-ban-default', memberPermissions: 'all' })).resolves.toMatchObject({
-			content: 'ran',
-		});
-		expect(ran).toBe(true);
+		await using bot = await createMockBot({ commands: [WorldMemberBan, WorldBotBan], world });
+		const allowed = await bot.slash({ name: 'world-member-ban', guildId: guild.id, channel: plain, user: member.user });
+		expect(allowed.content).toContain('member ok:');
+		expect(allowed.content).toContain(banRole.id);
 
-		ran = false;
-		await expect(bot.slash({ name: 'needs-ban-default', memberPermissions: ['BanMembers'] })).resolves.toMatchObject({
-			content: 'ran',
-		});
-		expect(ran).toBe(true);
-
-		await bot.close();
+		await expect(
+			bot.slash({ name: 'world-member-ban', guildId: guild.id, channel: denied, user: member.user }),
+		).resolves.toMatchObject({ content: 'missing member perms' });
+		await expect(
+			bot.slash({ name: 'world-member-ban', guildId: guild.id, channel: denied, user: owner.user }),
+		).resolves.toMatchObject({ content: expect.stringContaining('member ok:') });
+		await expect(
+			bot.slash({
+				name: 'world-member-ban',
+				guildId: guild.id,
+				channel: denied,
+				user: member.user,
+				memberPermissions: ['Administrator'],
+			}),
+		).resolves.toMatchObject({ content: expect.stringContaining('member ok:') });
+		await expect(bot.slash({ name: 'world-member-ban', guildId: 'missing-guild', user: member.user })).rejects.toThrow(
+			/Seeded guilds: world-guild/,
+		);
+		await expect(
+			bot.slash({ name: 'world-bot-ban', guildId: guild.id, channel: plain, user: member.user }),
+		).resolves.toMatchObject({ content: 'missing bot perms' });
 	});
 
 	test('role positions are available through the real cache for hierarchy checks', async () => {
@@ -385,7 +256,7 @@ describe('permission emulation', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [HierarchyCheck], world });
+		await using bot = await createMockBot({ commands: [HierarchyCheck], world });
 		await expect(
 			bot.slash({ name: 'hierarchy-check', guildId: guild.id, channel, user: actor.user }),
 		).resolves.toMatchObject({ content: 'target outranks you' });
@@ -393,6 +264,5 @@ describe('permission emulation', () => {
 		await expect(
 			bot.slash({ name: 'hierarchy-check', guildId: guild.id, channel, user: target.user }),
 		).resolves.toMatchObject({ content: 'can moderate' });
-		await bot.close();
 	});
 });

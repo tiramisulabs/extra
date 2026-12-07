@@ -589,7 +589,7 @@ describe('virtual clock', () => {
 		await bot.close();
 	});
 
-	test('close cancels a modal timer and surfaces the timeout continuation error', async () => {
+	test('close cancels modal and collector wait timers and surfaces continuation errors', async () => {
 		vi.useFakeTimers(FAKE_TIMER_OPTIONS);
 		const events: string[] = [];
 
@@ -600,23 +600,10 @@ describe('virtual clock', () => {
 					new Modal().setCustomId('close-modal').setTitle('Close').setComponents([]),
 					{ waitFor: 30_000 },
 				);
-				events.push(submit ? 'submitted' : 'timed-out');
+				events.push(submit ? 'submitted' : 'modal-timed-out');
 				throw new Error('modal close continuation failed');
 			}
 		}
-
-		const bot = await createMockBot({ commands: [CloseModalWait] });
-		await bot.slash({ name: 'close-modal-wait' });
-
-		await expect(bot.close()).rejects.toThrow('modal close continuation failed');
-		expect(events).toEqual(['timed-out']);
-		expect(vi.getTimerCount()).toBe(0);
-	});
-
-	test('close cancels a collector wait timer and surfaces the timeout continuation error', async () => {
-		vi.useFakeTimers(FAKE_TIMER_OPTIONS);
-		const events: string[] = [];
-
 		@Declare({ name: 'close-component-wait', description: 'Parks on a component until close' })
 		class CloseComponentWait extends Command {
 			async run(ctx: CommandContext) {
@@ -625,16 +612,20 @@ describe('virtual clock', () => {
 				]);
 				const message = await ctx.write({ content: 'waiting', components: [row] }, true);
 				const click = await message.createComponentCollector().waitFor('close-wait', 30_000);
-				events.push(click ? 'clicked' : 'timed-out');
+				events.push(click ? 'clicked' : 'collector-timed-out');
 				throw new Error('collector close continuation failed');
 			}
 		}
 
-		const bot = await createMockBot({ commands: [CloseComponentWait] });
-		await bot.slash({ name: 'close-component-wait' });
+		const modalBot = await createMockBot({ commands: [CloseModalWait] });
+		await modalBot.slash({ name: 'close-modal-wait' });
+		await expect(modalBot.close()).rejects.toThrow('modal close continuation failed');
+		expect(vi.getTimerCount()).toBe(0);
 
-		await expect(bot.close()).rejects.toThrow('collector close continuation failed');
-		expect(events).toEqual(['timed-out']);
+		const compBot = await createMockBot({ commands: [CloseComponentWait] });
+		await compBot.slash({ name: 'close-component-wait' });
+		await expect(compBot.close()).rejects.toThrow('collector close continuation failed');
+		expect(events).toEqual(['modal-timed-out', 'collector-timed-out']);
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
@@ -734,53 +725,23 @@ describe('virtual clock', () => {
 		await bot.close();
 	});
 
-	test('advanceTime drives a 60s idle collector onStop instantly', async () => {
+	test('advanceTime drives collector idle, collector timeout, and modal waitFor timeout instantly', async () => {
 		vi.useFakeTimers(FAKE_TIMER_OPTIONS);
-		const stops: (string | undefined)[] = [];
+		const events: string[] = [];
 
-		@Declare({ name: 'idlecollector', description: 'Opens a collector that idles out' })
+		@Declare({ name: 'idlecollector', description: 'Idles out' })
 		class IdleCommand extends Command {
 			async run(ctx: CommandContext) {
 				const row = new ActionRow<Button>().setComponents([
 					new Button().setCustomId('idle-btn').setLabel('Click').setStyle(ButtonStyle.Primary),
 				]);
 				const message = await ctx.write({ content: 'collecting', components: [row] }, true);
-				const collector = message.createComponentCollector({
-					idle: 60_000,
-					onStop: async reason => {
-						stops.push(reason);
-					},
-				});
-				collector.run('idle-btn', async () => {});
+				message
+					.createComponentCollector({ idle: 60_000, onStop: reason => void events.push(`idle:${reason}`) })
+					.run('idle-btn', async () => {});
 			}
 		}
-
-		const bot = await createMockBot({
-			commands: [IdleCommand],
-			timers: {
-				advance: ms => {
-					vi.advanceTimersByTime(ms);
-				},
-			},
-		});
-
-		await bot.slash({ name: 'idlecollector' });
-		expect(stops).toEqual([]);
-		await bot.advanceTime(60_000);
-		expect(stops).toEqual(['idle']);
-
-		await bot.close();
-	});
-
-	// A collector-level { timeout } fires onStop('timeout') but does NOT resolve a pending bare `waitFor(id)`
-	// (seyfert only resolves waitFor on a matching component or its own per-call timeout). So the abort-by-timeout
-	// branch lives in onStop, not after the await — and the flow must NOT be awaited to completion (it parks
-	// forever on the unresolved waitFor). Drive it: park with untilComponent, advanceTime to fire onStop, assert.
-	test('advanceTime fires a collector-level timeout via onStop (bare waitFor never resolves)', async () => {
-		vi.useFakeTimers(FAKE_TIMER_OPTIONS);
-		const events: string[] = [];
-
-		@Declare({ name: 'confirmflow', description: 'Opens a confirm collector with a timeout' })
+		@Declare({ name: 'confirmflow', description: 'Collector timeout' })
 		class ConfirmFlow extends Command {
 			async run(ctx: CommandContext) {
 				const row = new ActionRow<Button>().setComponents([
@@ -789,41 +750,15 @@ describe('virtual clock', () => {
 				const message = await ctx.write({ content: 'confirm?', components: [row] }, true);
 				const collector = message.createComponentCollector({
 					timeout: 20_000,
-					onStop: async reason => {
-						events.push(`stop:${reason}`);
-					},
+					onStop: reason => void events.push(`timeout:${reason}`),
 				});
 				const interaction = await collector.waitFor('confirm');
-				// Unreachable on a collector-level timeout — kept to prove the post-await branch never runs.
 				events.push(interaction ? 'confirmed' : 'after-await');
 			}
 		}
-
-		const bot = await createMockBot({
-			commands: [ConfirmFlow],
-			timers: { advance: ms => void vi.advanceTimersByTime(ms) },
-		});
-
-		const flow = bot.actor({ session: false }).slash({ name: 'confirmflow' });
-		await flow.untilComponent('confirm');
-		expect(events).toEqual([]);
-
-		await bot.advanceTime(20_000);
-		// onStop fired; the awaited waitFor stayed unresolved, so nothing after the await ran.
-		expect(events).toEqual(['stop:timeout']);
-
-		await bot.close();
-	});
-
-	test('advanceTime fires a modal waitFor timeout (null branch)', async () => {
-		vi.useFakeTimers(FAKE_TIMER_OPTIONS);
-		const outcomes: ('submitted' | 'timed-out')[] = [];
-
 		class WaitForButton extends ComponentCommand {
 			componentType = 'Button' as const;
-			filter(ctx: ComponentContext<'Button'>) {
-				return ctx.customId === 'open-waitfor';
-			}
+			customId = 'open-waitfor';
 			async run(ctx: ComponentContext<'Button'>) {
 				const modal = new Modal()
 					.setCustomId('waitfor-modal')
@@ -834,64 +769,56 @@ describe('virtual clock', () => {
 							.setComponent(new TextInput({ custom_id: 'rating', style: TextInputStyle.Short })),
 					]);
 				const submit = await ctx.interaction.modal(modal, { waitFor: 30_000 });
-				outcomes.push(submit ? 'submitted' : 'timed-out');
+				events.push(submit ? 'modal:submitted' : 'modal:timed-out');
 			}
 		}
 
 		const bot = await createMockBot({
+			commands: [IdleCommand, ConfirmFlow],
 			components: [WaitForButton],
-			timers: {
-				advance: ms => {
-					vi.advanceTimersByTime(ms);
-				},
-			},
+			timers: { advance: ms => void vi.advanceTimersByTime(ms) },
 		});
-		const user = apiUser({ id: '888' });
+		try {
+			const confirmFlow = bot.actor({ session: false }).slash({ name: 'confirmflow' });
+			await confirmFlow.untilComponent('confirm');
+			expect(events).toEqual([]);
+			await bot.advanceTime(20_000, confirmFlow);
+			// onStop fired; a bare waitFor stays unresolved on a collector-level timeout, so nothing after it ran.
+			expect(events).toEqual(['timeout:timeout']);
 
-		const dispatch = bot.actor({ session: false }).clickButton('open-waitfor', { user, allowSyntheticSource: true });
-		await dispatch.untilModal();
-		expect(outcomes).toEqual([]);
-		await bot.advanceTime(30_000);
-		await dispatch;
-		expect(outcomes).toEqual(['timed-out']);
+			const modalFlow = bot
+				.actor({ session: false })
+				.clickButton('open-waitfor', { user: apiUser({ id: '888' }), allowSyntheticSource: true });
+			await modalFlow.untilModal();
+			expect(events).toEqual(['timeout:timeout']);
+			await bot.advanceTime(30_000, modalFlow);
+			await modalFlow;
+			expect(events).toEqual(['timeout:timeout', 'modal:timed-out']);
 
-		await bot.close();
+			await bot.slash({ name: 'idlecollector' });
+			expect(events).toEqual(['timeout:timeout', 'modal:timed-out']);
+			await bot.advanceTime(60_000);
+			expect(events).toEqual(['timeout:timeout', 'modal:timed-out', 'idle:idle']);
+		} finally {
+			await bot.close();
+		}
 	});
 
-	test('advanceTime throws clearly when no fake timers are configured', async () => {
-		const bot = await createMockBot({});
-		await expect(bot.advanceTime(1000)).rejects.toThrow(/no fake timers configured/);
-		await bot.close();
-	});
+	test('advanceTime and flushPending guard misconfigured or setImmediate-faking timers, while internal waits stay real-time', async () => {
+		const bare = await createMockBot({});
+		await expect(bare.advanceTime(1000)).rejects.toThrow(/no fake timers configured/);
+		vi.useFakeTimers();
+		await expect(bare.flushPending()).rejects.toThrow(/fake timers/);
+		vi.useRealTimers();
+		await bare.close();
 
-	test('advanceTime throws clearly when fake timers also faked setImmediate', async () => {
-		const bot = await createMockBot({
-			timers: {
-				advance: ms => {
-					vi.advanceTimersByTime(ms);
-				},
-			},
-		});
-		// Default toFake replaces global setImmediate, which would deadlock the mock's drain — guard must throw.
+		const bot = await createMockBot({ timers: { advance: ms => void vi.advanceTimersByTime(ms) } });
 		vi.useFakeTimers();
 		await expect(bot.advanceTime(1000)).rejects.toThrow(/fake timers/);
 		vi.useRealTimers();
-		await bot.close();
-	});
 
-	test('flushPending throws clearly when fake timers also faked setImmediate', async () => {
-		const bot = await createMockBot({});
-		vi.useFakeTimers();
-		await expect(bot.flushPending()).rejects.toThrow(/fake timers/);
-		vi.useRealTimers();
-		await bot.close();
-	});
-
-	test('internal action waits still reject on real time under faked setTimeout', async () => {
-		const bot = await createMockBot({});
-		// With global setTimeout faked, a naive control timer would freeze and this wait would hang forever.
 		vi.useFakeTimers(FAKE_TIMER_OPTIONS);
-		await expect(bot.rest.waitUntilAction({ method: 'GET', route: '/never-happens' }, 50)).rejects.toThrow(/timed out/);
+		await expect(bot.rest.waitUntilAction({ method: 'GET', route: '/never-happens' }, 15)).rejects.toThrow(/timed out/);
 		vi.useRealTimers();
 		await bot.close();
 	});

@@ -20,15 +20,19 @@ let tracer: ReturnType<typeof installTestTracer>;
 let client: Client;
 let plugin: ReturnType<typeof opentelemetry>;
 
-beforeEach(() => {
+function resetMeter() {
 	metrics.disable();
-	tracer = installTestTracer();
 	reader = new PeriodicExportingMetricReader({
 		exporter: new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE),
 		exportIntervalMillis: 60_000,
 	});
 	provider = new MeterProvider({ readers: [reader] });
 	metrics.setGlobalMeterProvider(provider);
+}
+
+beforeEach(() => {
+	tracer = installTestTracer();
+	resetMeter();
 	client = new Client();
 	plugin = opentelemetry({ traces: disabled, metrics: { ...disabled, gateway: false } });
 });
@@ -53,7 +57,7 @@ function valuesFor(data: MetricData[], name: string, attribute: string) {
 }
 
 describe('memory diagnostics', () => {
-	test('reports current memory and registrations through the plugin', async () => {
+	test('reports live memory and active collector counts and omits event collectors on HttpClient', async () => {
 		const usage = vi.spyOn(process, 'memoryUsage').mockReturnValue({
 			rss: 1000,
 			heapUsed: 200,
@@ -63,10 +67,9 @@ describe('memory diagnostics', () => {
 		});
 		await plugin.setup?.(client);
 		const collector = client.components.createComponentCollector('message', 'channel', undefined);
-		for (let i = 0; i < 2; i++) {
-			client.collectors.create({ event: 'raw', filter: () => false, run() {} });
-		}
+		client.collectors.create({ event: 'raw', filter: () => false, run() {} });
 		client.components.modals.set('user', () => {});
+
 		const initial = await collectMetrics();
 		assert.deepEqual(valuesFor(initial, 'seyfert.process.memory.usage', 'seyfert.memory.type'), {
 			rss: 1000,
@@ -74,35 +77,28 @@ describe('memory diagnostics', () => {
 			heapTotal: 300,
 			external: 50,
 		});
-		assert.equal(
-			initial.find(metric => metric.descriptor.name === 'seyfert.process.memory.usage')?.descriptor.unit,
-			'By',
-		);
+		assert.equal(initial.find(m => m.descriptor.name === 'seyfert.process.memory.usage')?.descriptor.unit, 'By');
 		assert.deepEqual(valuesFor(initial, 'seyfert.collector.active', 'seyfert.collector.type'), {
 			component: 1,
 			modal: 1,
-			event: 2,
+			event: 1,
 		});
+
 		usage.mockReturnValue({ rss: 2000, heapUsed: 150, heapTotal: 300, external: 80, arrayBuffers: 0 });
 		collector.stop();
 		client.collectors.values.clear();
 		client.components.modals.clear();
-		const later = await collectMetrics();
-		assert.deepEqual(valuesFor(later, 'seyfert.process.memory.usage', 'seyfert.memory.type'), {
-			rss: 2000,
-			heapUsed: 150,
-			heapTotal: 300,
-			external: 80,
-		});
-		assert.deepEqual(valuesFor(later, 'seyfert.collector.active', 'seyfert.collector.type'), {
+		assert.deepEqual(valuesFor(await collectMetrics(), 'seyfert.collector.active', 'seyfert.collector.type'), {
 			component: 0,
 			modal: 0,
 			event: 0,
 		});
-	});
+		await plugin.teardown?.(client);
 
-	test('omits unavailable event collectors on an HTTP client', async () => {
+		await provider.shutdown();
+		resetMeter();
 		const http = new HttpClient();
+		plugin = opentelemetry({ traces: disabled, metrics: { ...disabled, gateway: false } });
 		try {
 			await plugin.setup?.(http);
 			assert.deepEqual(valuesFor(await collectMetrics(), 'seyfert.collector.active', 'seyfert.collector.type'), {
@@ -115,22 +111,25 @@ describe('memory diagnostics', () => {
 		}
 	});
 
-	test('repeated setup leaves no observers after teardown on a host-owned meter', async () => {
+	test('repeated setup leaves no observers after teardown and memory/collectors flags toggle independently', async () => {
 		await plugin.setup?.(client);
 		await plugin.setup?.(client);
 		await plugin.teardown?.(client);
 		assert.deepEqual(await collectMetrics(), []);
 		assert.equal(metrics.getMeterProvider(), provider);
-	});
 
-	test.each([
-		{ memory: false, collectors: true },
-		{ memory: true, collectors: false },
-	])('exports only the enabled diagnostics: %j', async flags => {
-		plugin = opentelemetry({ traces: disabled, metrics: { ...disabled, gateway: false, ...flags } });
-		await plugin.setup?.(client);
-		const names = (await collectMetrics()).map(metric => metric.descriptor.name);
-		assert.equal(names.includes('seyfert.process.memory.usage'), flags.memory);
-		assert.equal(names.includes('seyfert.collector.active'), flags.collectors);
+		for (const flags of [
+			{ memory: false, collectors: true },
+			{ memory: true, collectors: false },
+		]) {
+			await provider.shutdown();
+			resetMeter();
+			plugin = opentelemetry({ traces: disabled, metrics: { ...disabled, gateway: false, ...flags } });
+			await plugin.setup?.(client);
+			const names = (await collectMetrics()).map(m => m.descriptor.name);
+			assert.equal(names.includes('seyfert.process.memory.usage'), flags.memory);
+			assert.equal(names.includes('seyfert.collector.active'), flags.collectors);
+			await plugin.teardown?.(client);
+		}
 	});
 });

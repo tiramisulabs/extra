@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { resolve } from 'node:path';
@@ -420,7 +420,7 @@ test('close aggregates disposal errors after ending all runs', async () => {
 	await expect(host.close()).rejects.toBeInstanceOf(AggregateError);
 });
 
-test('reaper cleanup failures remain visible to close', async () => {
+test('reaper and close surface disposal errors as AggregateError', async () => {
 	const host = await startHosted({
 		...hostedOptions(life),
 		env: { LAB_CLEANUP_FAIL: '1' },
@@ -471,7 +471,7 @@ test('startHost validation, loopback HTTP and local host info', async () => {
 test('CLI rejects invalid hosted flag combinations', async () => {
 	const cli = resolve(process.cwd(), 'lib/host/cli.js');
 	const dataDir = await tempDataDir();
-	for (const args of [
+	const cases = [
 		['--public-origin', origin],
 		['--access', 'trusted-proxy'],
 		['--max-runs', '2'],
@@ -479,15 +479,28 @@ test('CLI rejects invalid hosted flag combinations', async () => {
 		['--public-origin', origin, '--access', 'trusted-proxy'],
 		['--unknown', 'value'],
 		['--port'],
-	]) {
-		const result = spawnSync(process.execPath, [cli, '--project', fixture, '--data', dataDir, ...args], {
-			cwd: process.cwd(),
-			env: { ...process.env, SLIPHER_LAB_BUILD_REVISION: '' },
-			encoding: 'utf8',
-		});
-		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('Usage: slipher-lab');
-	}
+	];
+	await Promise.all(
+		cases.map(
+			args =>
+				new Promise<void>((done, reject) => {
+					execFile(
+						process.execPath,
+						[cli, '--project', fixture, '--data', dataDir, ...args],
+						{ cwd: process.cwd(), env: { ...process.env, SLIPHER_LAB_BUILD_REVISION: '' }, encoding: 'utf8' },
+						(error, _stdout, stderr) => {
+							try {
+								expect((error as { code?: number } | null)?.code).toBe(1);
+								expect(stderr).toContain('Usage: slipher-lab');
+								done();
+							} catch (err) {
+								reject(err);
+							}
+						},
+					);
+				}),
+		),
+	);
 });
 
 test('CLI SIGTERM closes its hosted child', async () => {

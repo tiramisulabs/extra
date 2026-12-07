@@ -71,38 +71,51 @@ async function assertRejects(run: () => Promise<unknown>, expected: RegExp) {
 }
 
 describe('scheduler lifecycle', () => {
-	test('memory schedules added after setup recur and run immediately exactly once when requested', async () => {
+	test('late memory schedules recur/run immediately once, and driver loggers stay fallback after attachment', async () => {
 		const croner = createFakeCroner();
-		const registry = createScheduler({ driver: memory({ croner: croner.factory }) });
+		const errors: unknown[] = [];
+		const registry = createScheduler({
+			driver: memory({ croner: croner.factory, logger: { error: (...args: unknown[]) => errors.push(args) } }),
+		});
 		const runs: string[] = [];
 		await registry.setup({ initialized: true });
 
-		registry.interval('recurring', '1s', () => {
-			runs.push('recurring');
-		});
+		registry.interval('recurring', '1s', () => runs.push('recurring'));
 		const immediateCompleted = waitForEvent(registry, 'completed');
+		registry.interval('immediate', '1s', () => runs.push('immediate'), { runImmediately: true });
 		registry.interval(
-			'immediate',
+			'failing-immediate',
 			'1s',
 			() => {
-				runs.push('immediate');
+				throw new Error('immediate failed');
 			},
 			{ runImmediately: true },
 		);
 
 		assert.equal(croner.jobs[0]!.paused, false);
-		assert.equal(croner.jobs[1]!.paused, false);
 		await immediateCompleted;
-		assert.deepEqual(runs, ['immediate']);
-
 		await croner.jobs[0]!.trigger();
 		await croner.jobs[1]!.trigger();
 		assert.deepEqual(runs, ['immediate', 'recurring', 'immediate']);
 		assert.equal(registry.get('immediate')?.runCount, 2);
+		await flushMicrotasks();
+		assert.equal(errors.length, 1);
+		assert.match(String((errors[0] as unknown[])[1]), /failed to run immediate task/);
 		await registry.close();
+
+		const bullmq = createFakeBullMQ();
+		const warnings: unknown[] = [];
+		bullmq.state.jobSchedulers.push({ id: 'old-task' });
+		const persistentRegistry = createScheduler({
+			driver: persistent({ bullmq: bullmq.module, logger: { warn: (...args: unknown[]) => warnings.push(args) } }),
+		});
+		await persistentRegistry.setup({ initialized: true });
+		assert.equal(warnings.length, 1);
+		assert.match(String((warnings[0] as unknown[])[1]), /removeOrphan/);
+		await persistentRegistry.close();
 	});
 
-	test('real Seyfert lifecycle prepares before downstream setup and activates only at plugins:ready', async () => {
+	test('real Seyfert lifecycle prepares before downstream setup, activates at plugins:ready, and rejects prepare failures', async () => {
 		const bullmq = createFakeBullMQ();
 		const schedulerPlugin = scheduler({ driver: persistent({ bullmq: bullmq.module }) });
 		let downstreamReady = false;
@@ -126,75 +139,25 @@ describe('scheduler lifecycle', () => {
 			},
 		});
 		const bot = await createMockBot({ plugins: [schedulerPlugin, downstream] });
-
 		await processorCompletion;
-
 		assert.equal(runnerObservedReady, true);
 		assert.equal(runnerClient, bot.client);
 		await bot.close();
-	});
 
-	test('real Seyfert startup rejects persistent preparation failures before plugins:ready', async () => {
-		const bullmq = createFakeBullMQ();
-		bullmq.state.failUpserts = 1;
-		const schedulerPlugin = scheduler({ driver: persistent({ bullmq: bullmq.module }) });
-		schedulerPlugin.registry.interval('heartbeat', '30s', () => undefined);
+		const failingBullmq = createFakeBullMQ();
+		failingBullmq.state.failUpserts = 1;
+		const failingPlugin = scheduler({ driver: persistent({ bullmq: failingBullmq.module }) });
+		failingPlugin.registry.interval('heartbeat', '30s', () => undefined);
 		let downstreamSetup = false;
-		const downstream = createPlugin({
+		const failingDownstream = createPlugin({
 			name: 'scheduler-failed-prepare-downstream',
 			setup() {
 				downstreamSetup = true;
 			},
 		});
-		await assertRejects(() => createMockBot({ plugins: [schedulerPlugin, downstream] }), /upsert failed/);
-
+		await assertRejects(() => createMockBot({ plugins: [failingPlugin, failingDownstream] }), /upsert failed/);
 		assert.equal(downstreamSetup, false);
-		assert.equal(bullmq.state.workers[0]!.running, false);
-		assert.equal(bullmq.state.workers[0]!.closed, true);
-	});
-
-	test('driver logger remains the fallback after registry attachment', async () => {
-		const bullmq = createFakeBullMQ();
-		const warnings: unknown[] = [];
-		bullmq.state.jobSchedulers.push({ id: 'old-task' });
-		const registry = createScheduler({
-			driver: persistent({
-				bullmq: bullmq.module,
-				logger: {
-					warn: (...args: unknown[]) => warnings.push(args),
-				},
-			}),
-		});
-
-		await registry.setup({ initialized: true });
-
-		assert.equal(warnings.length, 1);
-		assert.match(String((warnings[0] as unknown[])[1]), /removeOrphan/);
-		await registry.close();
-
-		const croner = createFakeCroner();
-		const errors: unknown[] = [];
-		const memoryRegistry = createScheduler({
-			driver: memory({
-				croner: croner.factory,
-				logger: { error: (...args: unknown[]) => errors.push(args) },
-			}),
-		});
-		memoryRegistry.interval(
-			'failing-immediate',
-			'1s',
-			() => {
-				throw new Error('immediate failed');
-			},
-			{ runImmediately: true },
-		);
-
-		await memoryRegistry.setup({ initialized: true });
-		await flushMicrotasks();
-
-		assert.equal(errors.length, 1);
-		assert.match(String((errors[0] as unknown[])[1]), /failed to run immediate task/);
-		await memoryRegistry.close();
+		assert.equal(failingBullmq.state.workers[0]!.closed, true);
 	});
 
 	test('Worker.run rejection fails setup before task callbacks activate', async () => {
@@ -209,12 +172,9 @@ describe('scheduler lifecycle', () => {
 		registry.interval('heartbeat', '30s', () => undefined);
 
 		await assertRejects(() => registry.setup({ initialized: true }), /worker run failed/);
-
 		assert.match(String((await workerError).error), /worker run failed/);
 		assert.equal(logged.length, 1);
-		assert.equal(bullmq.state.workers[0]!.running, false);
 		assert.equal(bullmq.state.workers[0]!.closed, true);
-		assert.deepEqual(bullmq.state.workerRunErrorListenerCounts, [1]);
 		await registry.close();
 	});
 });

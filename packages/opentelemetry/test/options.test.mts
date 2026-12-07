@@ -7,17 +7,9 @@ import {
 	resolveTraceFlags,
 } from '../src/options';
 
-describe('signal flags', () => {
-	test('traces default cache spans off', () => {
-		assert.deepEqual(resolveTraceFlags(), {
-			interactions: true,
-			events: true,
-			rest: true,
-			cache: false,
-		});
-	});
-
-	test('metrics default all surfaces on', () => {
+describe('resolvePluginOptions', () => {
+	test('resolves default signal flags, serviceName, skipResources, and per-surface overrides', () => {
+		assert.deepEqual(resolveTraceFlags(), { interactions: true, events: true, rest: true, cache: false });
 		assert.deepEqual(resolveMetricFlags(), {
 			interactions: true,
 			events: true,
@@ -27,25 +19,16 @@ describe('signal flags', () => {
 			memory: true,
 			collectors: true,
 		});
-	});
-
-	test('allows overriding one surface independently', () => {
 		assert.equal(resolveTraceFlags({ cache: true }).cache, true);
 		assert.equal(resolveMetricFlags({ rest: false }).rest, false);
-	});
-});
 
-describe('resolvePluginOptions', () => {
-	test('fills serviceName and skipResources defaults', () => {
 		const resolved = resolvePluginOptions({});
 		assert.equal(resolved.serviceName, DEFAULT_SERVICE_NAME);
-		assert.equal(resolved.traces.cache, false);
-		assert.equal(resolved.metrics.cache, true);
 		assert.deepEqual([...resolved.cache.skipResources], [...DEFAULT_CACHE_SKIP_RESOURCES]);
 		assert.equal(resolved.checkIfShouldTrace({ kind: 'event', name: 'x', args: [] }), true);
 	});
 
-	test('puts remaining NodeSDK fields on sdk and strips plugin-only keys', () => {
+	test('forwards remaining NodeSDK fields on sdk and strips plugin-only keys', () => {
 		const spanProcessors: never[] = [];
 		const resolved = resolvePluginOptions({
 			serviceName: 'custom',
@@ -55,11 +38,9 @@ describe('resolvePluginOptions', () => {
 			checkIfShouldTrace: () => false,
 			spanProcessors,
 		});
-		assert.equal('serviceName' in resolved.sdk, false);
-		assert.equal('traces' in resolved.sdk, false);
-		assert.equal('metrics' in resolved.sdk, false);
-		assert.equal('cache' in resolved.sdk, false);
-		assert.equal('checkIfShouldTrace' in resolved.sdk, false);
+		for (const key of ['serviceName', 'traces', 'metrics', 'cache', 'checkIfShouldTrace']) {
+			assert.equal(key in resolved.sdk, false);
+		}
 		assert.equal(resolved.sdk.spanProcessors, spanProcessors);
 	});
 });

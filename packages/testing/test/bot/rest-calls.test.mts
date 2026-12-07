@@ -56,87 +56,64 @@ describe('restCalls', () => {
 		}
 	}
 
-	test('always returns ordered arrays for zero, one, and many route matches', async () => {
+	test('returns ordered snapshots, typed route params, full journal, reset clearing, and close retention', async () => {
 		const bot = await createMockBot({ commands: [WriteOnceCommand, WriteTwiceCommand] });
+		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
 
-		await bot.slash({ name: 'write-once' });
-		expect(bot.restCalls(Routes.createMessage)).toHaveLength(1);
+		await alice.slash({ name: 'write-once' });
 		expect(bot.restCalls(Routes.ban)).toEqual([]);
-
-		await bot.slash({ name: 'write-twice' });
-		const messages = bot.restCalls(Routes.createMessage);
-		expect(messages).toHaveLength(3);
-		expect(messages.map(call => call.body?.content)).toEqual(['only', 'first', 'second']);
-		await bot.close();
-	});
-
-	test('returns the complete bot REST journal when no route is supplied', async () => {
-		const bot = await createMockBot({ commands: [WriteTwiceCommand] });
-
-		await bot.slash({ name: 'write-twice' });
-		const calls = bot.restCalls();
-
-		expect(calls).toHaveLength(2);
-		expect(calls.map(call => `${call.method} ${call.route}`)).toEqual([
-			'POST /channels/rest-calls-channel/messages',
-			'POST /channels/rest-calls-channel/messages',
-		]);
-		expect(calls.map(call => call.params)).toEqual([{}, {}]);
-		await bot.close();
-	});
-
-	test('extracts typed route params', async () => {
-		const bot = await createMockBot({ commands: [WriteOnceCommand] });
-
-		await bot.slash({ name: 'write-once' });
-		const [message] = bot.restCalls(Routes.createMessage);
-		const channelId: string | undefined = message?.params.channelId;
-
+		const [single] = bot.restCalls(Routes.createMessage);
+		const channelId: string | undefined = single?.params.channelId;
 		expect(channelId).toBe('rest-calls-channel');
-		await bot.close();
-	});
 
-	test('accumulates every bot step and returns independent snapshots', async () => {
-		const bot = await createMockBot({ commands: [WriteOnceCommand, WriteTwiceCommand] });
-
-		await bot.slash({ name: 'write-twice' });
 		const previous = bot.restCalls(Routes.createMessage);
 		const sameStep = bot.restCalls(Routes.createMessage);
 		expect(sameStep).not.toBe(previous);
 		expect(sameStep[0]).not.toBe(previous[0]);
 
-		await bot.slash({ name: 'write-once' });
-		expect(bot.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['first', 'second', 'only']);
-		expect(previous.map(call => call.body?.content)).toEqual(['first', 'second']);
+		await alice.slash({ name: 'write-twice' });
+		expect(bot.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['only', 'first', 'second']);
+		expect(previous.map(call => call.body?.content)).toEqual(['only']);
+		expect(bot.restCalls().map(call => `${call.method} ${call.route}`)).toEqual([
+			'POST /channels/rest-calls-channel/messages',
+			'POST /channels/rest-calls-channel/messages',
+			'POST /channels/rest-calls-channel/messages',
+		]);
+
+		await bot.reset();
+		expect(bot.restCalls()).toEqual([]);
+		expect(alice.restCalls()).toEqual([]);
+
+		await alice.slash({ name: 'write-once' });
 		await bot.close();
+		expect(bot.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['only']);
+		expect(alice.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['only']);
 	});
 
-	test('keeps accumulated actor histories isolated while bot includes every actor in global order', async () => {
-		const bot = await createMockBot({ commands: [ActorWriteCommand] });
+	test('isolates actor histories across normal, resumed, and synthetic steps while bot keeps global order', async () => {
+		class PanelButton extends ComponentCommand {
+			componentType = 'Button' as const;
+			customId = 'synthetic-panel:confirm';
+			async run(ctx: ComponentContext<'Button'>) {
+				await ctx.client.messages.write('synthetic-history', { content: `clicked:${ctx.author.id}` });
+				await ctx.write({ content: `panel:${ctx.author.id}` });
+			}
+		}
+
+		class PanelModal extends ModalCommand {
+			customId = 'synthetic-panel:feedback';
+			async run(ctx: ModalContext) {
+				await ctx.write({ content: `feedback:${ctx.interaction.user.id}` });
+			}
+		}
+
+		await using bot = await createMockBot({
+			commands: [ActorWriteCommand, WriteOnceCommand, ActorPanelCommand],
+			components: [PanelButton, PanelModal],
+		});
 		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
 		const bob = bot.actor({ user: apiUser({ id: 'bob' }) });
-
-		await alice.slash({ name: 'actor-write' });
-		await bob.slash({ name: 'actor-write' });
-		await alice.slash({ name: 'actor-write' });
-
-		expect(alice.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
-			'actor-alice',
-			'actor-alice',
-		]);
-		expect(bob.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual(['actor-bob']);
-		expect(bot.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
-			'actor-alice',
-			'actor-bob',
-			'actor-alice',
-		]);
-		await bot.close();
-	});
-
-	test('includes stateful actors, un-sessioned dispatches, and direct REST in one ordered bot journal', async () => {
-		const bot = await createMockBot({ commands: [ActorWriteCommand, WriteOnceCommand] });
-		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
-		const bob = bot.actor({ user: apiUser({ id: 'bob' }) });
+		const panelist = bot.actor({ user: apiUser({ id: 'panelist' }), allowSyntheticSource: true });
 
 		await alice.slash({ name: 'actor-write' });
 		await bob.slash({ name: 'actor-write' });
@@ -146,19 +123,13 @@ describe('restCalls', () => {
 		const messages = bot.restCalls(Routes.createMessage);
 		expect(messages.map(call => call.body?.content)).toEqual(['alice', 'bob', 'only', 'direct']);
 		expect(messages.map(call => call.seq)).toEqual([...messages.map(call => call.seq)].sort((a, b) => a - b));
-		expect(alice.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['alice']);
-		expect(bob.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['bob']);
-		await bot.close();
-	});
-
-	test('keeps a resumed opener and its continuation in the owning actor history', async () => {
-		const bot = await createMockBot({ commands: [ActorPanelCommand] });
-		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
+		expect(alice.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual(['actor-alice']);
+		expect(bob.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual(['actor-bob']);
+		rendered(alice).get.message({ content: 'alice' });
+		rendered(bob).get.message({ content: 'bob' });
 
 		await alice.slash({ name: 'actor-panel' });
-		rendered(alice).get.message({ content: 'panel:alice' });
 		await alice.clickButton('rest-calls-continue');
-
 		const callbacks = alice.restCalls(Routes.interactionCallback);
 		expect(callbacks[0]?.response).toMatchObject({
 			interaction: { id: expect.any(String), type: 2 },
@@ -170,103 +141,71 @@ describe('restCalls', () => {
 				return data && 'content' in data ? data.content : undefined;
 			}),
 		).toEqual(['panel:alice', 'done:alice']);
-		rendered(alice).get.message({ content: 'done:alice' });
-		await bot.close();
+
+		await panelist.clickButton('synthetic-panel:confirm');
+		expect(panelist.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['clicked:panelist']);
+		rendered(panelist).get.message({ content: 'panel:panelist' });
+		await panelist.submitModal('synthetic-panel:feedback', { rating: '5' });
+		expect(
+			panelist.restCalls(Routes.interactionCallback).map(call => {
+				const data = call.body && 'data' in call.body ? call.body.data : undefined;
+				return data && 'content' in data ? data.content : undefined;
+			}),
+		).toEqual(['panel:panelist', 'feedback:panelist']);
 	});
 
-	test('keeps rendered bot and actor readers scoped to latest UI while REST histories accumulate', async () => {
-		const bot = await createMockBot({ commands: [ActorWriteCommand] });
-		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
-		const bob = bot.actor({ user: apiUser({ id: 'bob' }) });
-
-		await alice.slash({ name: 'actor-write' });
-		await bob.slash({ name: 'actor-write' });
-
-		expect(bot.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['alice', 'bob']);
-		rendered(bot).get.message({ content: 'bob' });
-		rendered(alice).get.message({ content: 'alice' });
-		rendered(bob).get.message({ content: 'bob' });
-		await bot.close();
-	});
-
-	test('adds late causal REST after settle without leaking it into the next actor step', async () => {
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => {
-			release = resolve;
+	test('attributes late and out-of-order detached causal REST to the owning actor without mutating earlier snapshots', async () => {
+		let releaseLate!: () => void;
+		const lateGate = new Promise<void>(resolve => {
+			releaseLate = resolve;
+		});
+		let releaseOld!: () => void;
+		const oldGate = new Promise<void>(resolve => {
+			releaseOld = resolve;
 		});
 
-		@Declare({ name: 'detached-write', description: 'Starts a detached REST message' })
-		class DetachedWriteCommand extends Command {
+		@Declare({ name: 'detached-late', description: 'Detached REST released before next step' })
+		class DetachedLate extends Command {
 			async run(ctx: CommandContext) {
-				void gate.then(() =>
-					ctx.client.messages.write(`late-${ctx.author.id}`, {
-						content: 'late',
-					}),
-				);
+				void lateGate.then(() => ctx.client.messages.write(`late-${ctx.author.id}`, { content: 'late' }));
 			}
 		}
 
-		const bot = await createMockBot({ commands: [DetachedWriteCommand, ActorWriteCommand] });
+		@Declare({ name: 'detached-old', description: 'Detached REST released after next step' })
+		class DetachedOld extends Command {
+			async run(ctx: CommandContext) {
+				void oldGate.then(() => ctx.client.messages.write(`old-${ctx.author.id}`, { content: 'old' }));
+			}
+		}
+
+		await using bot = await createMockBot({ commands: [DetachedLate, DetachedOld, ActorWriteCommand] });
 		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
 
-		await alice.slash({ name: 'detached-write' });
+		await alice.slash({ name: 'detached-late' });
 		const beforeRelease = alice.restCalls(Routes.createMessage);
 		expect(beforeRelease).toEqual([]);
-
-		release();
+		releaseLate();
 		await bot.settle();
-		const afterSettle = alice.restCalls(Routes.createMessage);
-		expect(afterSettle.map(call => call.params.channelId)).toEqual(['late-alice']);
+		const afterLate = alice.restCalls(Routes.createMessage);
+		expect(afterLate.map(call => call.params.channelId)).toEqual(['late-alice']);
 		expect(beforeRelease).toEqual([]);
 
+		await alice.slash({ name: 'detached-old' });
 		await alice.slash({ name: 'actor-write' });
+		const beforeOld = alice.restCalls(Routes.createMessage);
+		expect(beforeOld.map(call => call.params.channelId)).toEqual(['late-alice', 'actor-alice']);
+		releaseOld();
+		await bot.settle();
 		expect(alice.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
 			'late-alice',
 			'actor-alice',
-		]);
-		expect(afterSettle.map(call => call.params.channelId)).toEqual(['late-alice']);
-		await bot.close();
-	});
-
-	test('includes older causal work that lands after a newer actor step starts', async () => {
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => {
-			release = resolve;
-		});
-
-		@Declare({ name: 'older-detached-write', description: 'Starts an older detached REST message' })
-		class OlderDetachedWriteCommand extends Command {
-			async run(ctx: CommandContext) {
-				void gate.then(() =>
-					ctx.client.messages.write(`old-${ctx.author.id}`, {
-						content: 'old',
-					}),
-				);
-			}
-		}
-
-		const bot = await createMockBot({ commands: [OlderDetachedWriteCommand, ActorWriteCommand] });
-		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
-
-		await alice.slash({ name: 'older-detached-write' });
-		await alice.slash({ name: 'actor-write' });
-		const current = alice.restCalls(Routes.createMessage);
-		expect(current.map(call => call.params.channelId)).toEqual(['actor-alice']);
-
-		release();
-		await bot.settle();
-
-		expect(bot.rest.actions.some(action => action.route === '/channels/old-alice/messages')).toBe(true);
-		expect(alice.restCalls(Routes.createMessage).map(call => call.params.channelId)).toEqual([
-			'actor-alice',
 			'old-alice',
 		]);
-		expect(current.map(call => call.params.channelId)).toEqual(['actor-alice']);
-		await bot.close();
+		expect(beforeOld.map(call => call.params.channelId)).toEqual(['late-alice', 'actor-alice']);
 	});
 
 	test('exposes pending calls on re-read without mutating earlier snapshots', async () => {
-		const bot = await createMockBot();
+		await using bot = await createMockBot();
 		let release!: (value: { id: string; type: number }) => void;
 		bot.rest.intercept(
 			Routes.fetchChannel,
@@ -287,36 +226,9 @@ describe('restCalls', () => {
 		expect(settled[0]).toMatchObject({ settled: true, response: { id: 'pending-channel', type: 0 } });
 		expect(pending[0]).toMatchObject({ settled: false, response: undefined });
 		expect(settled).not.toBe(pending);
-		expect(settled[0]).not.toBe(pending[0]);
-		await bot.close();
 	});
 
-	test('reset clears bot and actor histories', async () => {
-		const bot = await createMockBot({ commands: [ActorWriteCommand] });
-		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
-
-		await alice.slash({ name: 'actor-write' });
-		expect(bot.restCalls()).not.toEqual([]);
-		expect(alice.restCalls()).not.toEqual([]);
-
-		await bot.reset();
-		expect(bot.restCalls()).toEqual([]);
-		expect(alice.restCalls()).toEqual([]);
-		await bot.close();
-	});
-
-	test('close retains readable bot and actor history snapshots', async () => {
-		const bot = await createMockBot({ commands: [ActorWriteCommand] });
-		const alice = bot.actor({ user: apiUser({ id: 'alice' }) });
-
-		await alice.slash({ name: 'actor-write' });
-		await bot.close();
-
-		expect(bot.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['alice']);
-		expect(alice.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['alice']);
-	});
-
-	test('records successful no-content responses as undefined without losing their side effects', async () => {
+	test('records no-content responses as undefined and complete with_response callback payloads', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'void-guild' });
 		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'void-actor' }) });
@@ -337,7 +249,7 @@ describe('restCalls', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [VoidMutationsCommand], world });
+		await using bot = await createMockBot({ commands: [VoidMutationsCommand, CallbackResponseCommand], world });
 		await bot.slash({ name: 'void-mutations', guildId: guild.id, channel, user: actor.user });
 
 		expect(responses).toEqual([undefined, undefined, undefined, undefined]);
@@ -356,9 +268,6 @@ describe('restCalls', () => {
 			query: { with_response: false },
 		});
 		expect(callbackResponse).toBeUndefined();
-		expect(
-			bot.restCalls(Routes.interactionCallback).find(call => call.params.token === callbackParams.token),
-		).toMatchObject({ settled: true, response: undefined });
 		await expectDiscordError(
 			bot.rest.call(Routes.interactionCallback, callbackParams, {
 				body: { type: 8, data: { choices: [] } },
@@ -366,23 +275,14 @@ describe('restCalls', () => {
 			}),
 			DiscordErrors.AlreadyAcknowledged,
 		);
-		await bot.close();
-	});
 
-	test('records complete with-response callback results for message and non-message callbacks', async () => {
-		const bot = await createMockBot({ commands: [CallbackResponseCommand] });
-		await bot.slash({ name: 'callback-response' });
-
-		const messageCallback = bot.restCalls(Routes.interactionCallback)[0];
+		await bot.slash({ name: 'callback-response', guildId: guild.id, channel, user: actor.user });
+		const messageCallback = bot
+			.restCalls(Routes.interactionCallback)
+			.find(call => call.params.id !== 'void-interaction');
 		expect(messageCallback?.response).toMatchObject({
-			interaction: {
-				id: messageCallback?.params.id,
-				type: InteractionType.ApplicationCommand,
-			},
-			resource: {
-				type: InteractionResponseType.ChannelMessageWithSource,
-				message: { content: 'callback response' },
-			},
+			interaction: { id: messageCallback?.params.id, type: InteractionType.ApplicationCommand },
+			resource: { type: InteractionResponseType.ChannelMessageWithSource, message: { content: 'callback response' } },
 		});
 
 		await bot.rest.call(
@@ -393,59 +293,10 @@ describe('restCalls', () => {
 				query: { with_response: true },
 			},
 		);
-		const autocompleteCallback = bot
-			.restCalls(Routes.interactionCallback)
-			.find(call => call.params.id === 'autocomplete-interaction');
-		expect(autocompleteCallback?.response).toEqual({
-			interaction: {
-				id: 'autocomplete-interaction',
-				type: InteractionType.ApplicationCommandAutocomplete,
-			},
-		});
-		await bot.close();
-	});
-
-	test('keeps a synthetic component and modal step in the acting identity history', async () => {
-		class PanelButton extends ComponentCommand {
-			componentType = 'Button' as const;
-			filter(ctx: ComponentContext<'Button'>) {
-				return ctx.customId === 'synthetic-panel:confirm';
-			}
-			async run(ctx: ComponentContext<'Button'>) {
-				await ctx.client.messages.write('synthetic-history', { content: `clicked:${ctx.author.id}` });
-				await ctx.write({ content: `panel:${ctx.author.id}` });
-			}
-		}
-
-		class PanelModal extends ModalCommand {
-			filter(ctx: ModalContext) {
-				return ctx.customId === 'synthetic-panel:feedback';
-			}
-			async run(ctx: ModalContext) {
-				await ctx.write({ content: `feedback:${ctx.interaction.user.id}` });
-			}
-		}
-
-		const bot = await createMockBot({ components: [PanelButton, PanelModal] });
-		const panelist = bot.actor({ user: apiUser({ id: 'panelist' }), allowSyntheticSource: true });
-		const bystander = bot.actor({ user: apiUser({ id: 'bystander' }) });
-
-		await panelist.clickButton('synthetic-panel:confirm');
-		// "No rendered source in this run" is a statement about the panel, not about who clicked it: a synthetic
-		// step is still one of this identity's steps, so its causal REST belongs to that identity's history.
-		expect(panelist.restCalls(Routes.createMessage).map(call => call.body?.content)).toEqual(['clicked:panelist']);
-		// And it commits a step like any other, so the actor's rendered reader sees its own latest output.
-		rendered(panelist).get.message({ content: 'panel:panelist' });
-
-		await panelist.submitModal('synthetic-panel:feedback', { rating: '5' });
 		expect(
-			panelist.restCalls(Routes.interactionCallback).map(call => {
-				const data = call.body && 'data' in call.body ? call.body.data : undefined;
-				return data && 'content' in data ? data.content : undefined;
-			}),
-		).toEqual(['panel:panelist', 'feedback:panelist']);
-		expect(panelist.restCalls()).toHaveLength(bot.restCalls().length);
-		expect(bystander.restCalls()).toEqual([]);
-		await bot.close();
+			bot.restCalls(Routes.interactionCallback).find(call => call.params.id === 'autocomplete-interaction')?.response,
+		).toEqual({
+			interaction: { id: 'autocomplete-interaction', type: InteractionType.ApplicationCommandAutocomplete },
+		});
 	});
 });

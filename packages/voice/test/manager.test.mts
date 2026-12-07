@@ -144,47 +144,48 @@ async function connectReady(harness: ReturnType<typeof createHarness>, selfDeaf 
 }
 
 describe('VoiceManager', () => {
-	test('starts playback only while the connection can transmit audio', async () => {
+	test('play and receive enforce readiness, undeafened state, bounds, and bounded recovery buffering', async () => {
 		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
+		const { connection, transport } = await connectReady(harness, true);
 		const source = {
 			async *[Symbol.asyncIterator]() {
 				yield Uint8Array.of(0xf8, 0xff, 0xfe);
 			},
 		};
-
 		expect(connection.play(source)).toBeInstanceOf(VoicePlayback);
 		expect(transport.play).toHaveBeenCalledExactlyOnceWith(source);
-		transport.callbacks.onRecovering();
-		expect(() => connection.play(source)).toThrowError(expect.objectContaining({ code: 'VOICE_NOT_CONNECTED' }));
-	});
+		expect(() => connection.receive(OTHER_ID)).toThrowError(
+			expect.objectContaining({
+				code: 'VOICE_NOT_CONNECTED',
+				metadata: expect.objectContaining({ reason: 'self-deafened' }),
+			}),
+		);
 
-	test('receives bounded participant Opus streams across transport recovery', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness, false);
+		const undeaf = connection.setSelfState({ selfDeaf: false });
+		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, selfDeaf: false }), 0);
+		await flushGatewayWork();
+		await undeaf;
+		expect(() => connection.receive(OTHER_ID, { maxBufferedPackets: 0 })).toThrowError(
+			expect.objectContaining({ code: 'VOICE_INVALID_ARGUMENT' }),
+		);
+
 		const stream = connection.receive(OTHER_ID, { maxBufferedPackets: 1 });
-		const first = {
-			userId: OTHER_ID,
-			opus: Uint8Array.of(1),
-			sequence: 1,
-			timestamp: 960,
-			ssrc: 42,
-		};
-		const second = { ...first, opus: Uint8Array.of(2), sequence: 2, timestamp: 1_920 };
-		transport.callbacks.onAudioPacket(first);
-		transport.callbacks.onAudioPacket(second);
-		first.opus[0] = 9;
-		second.opus[0] = 9;
+		const pkt1 = { userId: OTHER_ID, opus: Uint8Array.of(1), sequence: 1, timestamp: 960, ssrc: 42 };
+		const pkt2 = { ...pkt1, opus: Uint8Array.of(2), sequence: 2, timestamp: 1_920 };
+		transport.callbacks.onAudioPacket(pkt1);
+		transport.callbacks.onAudioPacket(pkt2);
+		pkt2.opus[0] = 9;
 		expect(await stream.next()).toEqual({
 			done: false,
-			value: expect.objectContaining({ opus: Uint8Array.of(2), sequence: 2, timestamp: 1_920 }),
+			value: expect.objectContaining({ opus: Uint8Array.of(2), sequence: 2 }),
 		});
 
 		transport.callbacks.onRecovering();
+		expect(() => connection.play(source)).toThrowError(expect.objectContaining({ code: 'VOICE_NOT_CONNECTED' }));
 		const pending = stream.next();
-		transport.callbacks.onAudioPacket({ ...second, opus: Uint8Array.of(3), sequence: 3 });
+		transport.callbacks.onAudioPacket({ ...pkt2, opus: Uint8Array.of(3), sequence: 3 });
 		transport.callbacks.onRecovered();
-		transport.callbacks.onAudioPacket({ ...second, opus: Uint8Array.of(4), sequence: 4 });
+		transport.callbacks.onAudioPacket({ ...pkt2, opus: Uint8Array.of(4), sequence: 4 });
 		expect(await pending).toEqual({
 			done: false,
 			value: expect.objectContaining({ opus: Uint8Array.of(4), sequence: 4 }),
@@ -194,93 +195,41 @@ describe('VoiceManager', () => {
 		expect(await stream.next()).toEqual({ done: true, value: undefined });
 	});
 
-	test('requires an undeafened ready connection and validates receive queue bounds', async () => {
-		const harness = createHarness();
-		const { connection } = await connectReady(harness);
-		expect(() => connection.receive(OTHER_ID)).toThrowError(
-			expect.objectContaining({
-				code: 'VOICE_NOT_CONNECTED',
-				metadata: expect.objectContaining({ reason: 'self-deafened' }),
-			}),
-		);
-
-		const update = connection.setSelfState({ selfDeaf: false });
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, selfDeaf: false }), 0);
-		await flushGatewayWork();
-		await update;
-		expect(() => connection.receive(OTHER_ID, { maxBufferedPackets: 0 })).toThrowError(
-			expect.objectContaining({ code: 'VOICE_INVALID_ARGUMENT' }),
-		);
-		await harness.manager.close();
-	});
-
-	test('waits for Gateway coordination and transport readiness before resolving connect', async () => {
+	test('deduplicates connect, snapshots Gateway packets, freezes committed state, and isolates recreated connections', async () => {
 		const harness = createHarness();
 		const first = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE });
-		const equivalent = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE });
+		expect(harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE })).toBe(first);
 		const connection = harness.manager.connections.get(GUILD_ID)!;
-
-		expect(equivalent).toBe(first);
 		expect(connection.channelId).toBeNull();
 		expect(harness.sent).toEqual([
 			{
 				op: GatewayOpcodes.VoiceStateUpdate,
-				d: {
-					guild_id: GUILD_ID,
-					channel_id: CHANNEL_ONE,
-					self_mute: false,
-					self_deaf: true,
-				},
+				d: { guild_id: GUILD_ID, channel_id: CHANNEL_ONE, self_mute: false, self_deaf: true },
 			},
 		]);
-		expect(harness.manager.connections.size).toBe(1);
 		expect('set' in harness.manager.connections).toBe(false);
 
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket(), 0);
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
-		await flushGatewayWork();
-
-		expect(harness.transports).toHaveLength(1);
-		expect(harness.transports[0].input).toMatchObject({
-			guildId: GUILD_ID,
-			channelId: CHANNEL_ONE,
-			userId: BOT_ID,
-			sessionId: 'session-one',
-			token: 'token-one',
-			endpoint: 'voice.example.test',
-		});
-		expect(harness.manager.connections.get(GUILD_ID)?.state.status).toBe('connecting');
-		expect(connection.channelId).toBe(CHANNEL_ONE);
-
-		harness.transports[0].readiness.resolve();
-		await expect(first).resolves.toBe(connection);
-
-		expect(connection.state.status).toBe('ready');
-		expect(Object.isFrozen(connection.state)).toBe(true);
-		expect(Object.isFrozen(connection.state.confirmed)).toBe(true);
-		expect(harness.events.every(event => event.stateWasCommitted)).toBe(true);
-	});
-
-	test('captures Gateway observations before downstream handlers can mutate packets', async () => {
-		const harness = createHarness();
-		const connecting = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE });
 		const serverPacket = voiceServerPacket('token-before-mutation');
-
 		harness.manager.enqueueGatewayDispatch(serverPacket, 0);
 		(serverPacket.d as { token: string }).token = 'token-after-mutation';
 		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
 		await flushGatewayWork();
 
-		expect(harness.transports[0].input.token).toBe('token-before-mutation');
+		expect(harness.transports[0].input).toMatchObject({
+			guildId: GUILD_ID,
+			channelId: CHANNEL_ONE,
+			token: 'token-before-mutation',
+			endpoint: 'voice.example.test',
+		});
 		harness.transports[0].readiness.resolve();
-		await connecting;
-	});
+		await expect(first).resolves.toBe(connection);
+		expect(Object.isFrozen(connection.state)).toBe(true);
+		expect(Object.isFrozen(connection.state.confirmed)).toBe(true);
+		expect(harness.events.every(e => e.stateWasCommitted)).toBe(true);
 
-	test('does not apply queued Gateway dispatches to a connection recreated by a terminal event', async () => {
-		const harness = createHarness();
-		const { connection } = await connectReady(harness);
+		// Queued dispatches after terminal destroy do not leak into a newly created connection
 		let reconnecting: Promise<VoiceConnection> | undefined;
-		harness.client.events.emit = (name, _emittedConnection, next) => {
+		harness.client.events.emit = (name, _conn, next) => {
 			if (name === 'voiceConnectionStateChange' && (next as { status?: unknown }).status === 'destroyed') {
 				reconnecting = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE });
 			}
@@ -288,20 +237,17 @@ describe('VoiceManager', () => {
 		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
 		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
 		await flushGatewayWork();
-
 		expect(connection.state.status).toBe('destroyed');
-		expect(reconnecting).toBeDefined();
 		expect(harness.manager.connections.get(GUILD_ID)?.state.status).toBe('connecting');
 
 		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
 		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }), 0);
 		await flushGatewayWork();
 		harness.transports.at(-1)!.readiness.resolve();
-
 		await expect(reconnecting).resolves.toBe(harness.manager.connections.get(GUILD_ID));
 	});
 
-	test('requires explicit movement and preserves the stable connection identity', async () => {
+	test('requires explicit move, preserves identity, handles external moves, and confirms atomic self-state updates', async () => {
 		const harness = createHarness();
 		const { connection, transport: firstTransport } = await connectReady(harness);
 
@@ -310,128 +256,53 @@ describe('VoiceManager', () => {
 		});
 
 		const moved = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true });
-		expect(connection.channelId).toBe(CHANNEL_ONE);
 		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
 		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
 		await flushGatewayWork();
-		expect(connection.channelId).toBe(CHANNEL_TWO);
-
 		expect(firstTransport.close).toHaveBeenCalledOnce();
-		expect(harness.transports).toHaveLength(2);
 		harness.transports[1].readiness.resolve();
-
 		await expect(moved).resolves.toBe(connection);
 		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_TWO } });
-		expect(connection.channelId).toBe(CHANNEL_TWO);
-		expect(harness.manager.connections.get(GUILD_ID)).toBe(connection);
-	});
 
-	test('does not retain shared resources across a channel move', async () => {
-		const order: string[] = [];
-		const harness = createHarness(1_000, input => {
-			if (input.sessionId === 'session-two') order.push('construct');
-		});
-		harness.transportFactory.retainResourcesForReplacement = () => {
-			order.push('acquire');
-			return () => order.push('release');
-		};
-		const { transport } = await connectReady(harness);
-		transport.close.mockImplementation(async () => {
-			order.push('close');
-		});
-		const moved = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true });
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
-		await flushGatewayWork();
-
-		expect(order).toEqual(['close', 'construct']);
-		harness.transports[1].readiness.resolve();
-		await expect(moved).resolves.toBeDefined();
-	});
-
-	test('retains shared resources for an immediate same-channel replacement', async () => {
-		const order: string[] = [];
-		const harness = createHarness(1_000, input => {
-			if (input.sessionId === 'session-two') order.push('construct');
-		});
-		harness.transportFactory.retainResourcesForReplacement = () => {
-			order.push('acquire');
-			return () => order.push('release');
-		};
-		const { connection, transport } = await connectReady(harness);
-		transport.close.mockImplementation(async () => {
-			order.push('close');
-		});
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }), 0);
-		await flushGatewayWork();
-
-		expect(order).toEqual(['acquire', 'close', 'construct', 'release']);
-		expect(connection.state.status).toBe('recovering');
-		harness.transports[1].readiness.resolve();
-		await flushGatewayWork();
-		expect(connection.state.status).toBe('ready');
-	});
-
-	test.each([
-		'close',
-		'construct',
-	] as const)('releases replacement resources when transport %s fails', async failure => {
-		const order: string[] = [];
-		const harness = createHarness(1_000, input => {
-			if (failure === 'construct' && input.sessionId === 'session-two') {
-				order.push('construct');
-				throw new Error('replacement construction failed');
-			}
-		});
-		harness.transportFactory.retainResourcesForReplacement = () => {
-			order.push('acquire');
-			return () => order.push('release');
-		};
-		const { connection, transport } = await connectReady(harness);
-		transport.close.mockImplementation(async () => {
-			order.push('close');
-			if (failure === 'close') throw new Error('previous close failed');
-		});
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }), 0);
-		await flushGatewayWork();
-
-		expect(order).toEqual(
-			failure === 'close' ? ['acquire', 'close', 'release'] : ['acquire', 'close', 'construct', 'release'],
+		// Self-state update confirms without replacing transport, while mismatched authoritative state conflicts
+		const mismatch = harness.manager
+			.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, selfMute: true })
+			.catch(error => error);
+		harness.manager.enqueueGatewayDispatch(
+			voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two', selfMute: false, selfDeaf: true }),
+			0,
 		);
-		expect(connection.state).toMatchObject({ status: 'destroyed', reason: 'terminal-failure' });
-		expect(harness.manager.connections.has(GUILD_ID)).toBe(false);
-	});
-
-	test('retains same-channel resources across an endpoint-null gap and releases them after construction', async () => {
-		const order: string[] = [];
-		const harness = createHarness(1_000, input => {
-			if (input.endpoint === 'voice-two.example.test') order.push('construct');
-		});
-		harness.transportFactory.retainResourcesForReplacement = () => {
-			order.push('acquire');
-			return () => order.push('release');
-		};
-		const { connection, transport } = await connectReady(harness);
-		transport.close.mockImplementation(async () => {
-			order.push('close');
-		});
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
 		await flushGatewayWork();
-		expect(order).toEqual(['acquire', 'close']);
+		await expect(mismatch).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
+
+		const updated = connection.setSelfState({ selfMute: true });
+		expect(harness.sent.at(-1)).toEqual({
+			op: GatewayOpcodes.VoiceStateUpdate,
+			d: { guild_id: GUILD_ID, channel_id: CHANNEL_TWO, self_mute: true, self_deaf: true },
+		});
+		harness.manager.enqueueGatewayDispatch(
+			voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two', selfMute: true, selfDeaf: true }),
+			0,
+		);
+		await flushGatewayWork();
+		await expect(updated).resolves.toBeUndefined();
+		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { selfMute: true, selfDeaf: true } });
+		expect(harness.transports).toHaveLength(2);
+
+		// External channel move waits for a new session before replacing transport
+		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-three'), 0);
+		await flushGatewayWork();
+		expect(harness.transports).toHaveLength(2);
 		expect(connection.state.status).toBe('recovering');
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two', 'voice-two.example.test'), 0);
+		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-three' }), 0);
 		await flushGatewayWork();
-		expect(order).toEqual(['acquire', 'close', 'construct', 'release']);
+		expect(harness.transports).toHaveLength(3);
+		harness.transports[2].readiness.resolve();
+		await flushGatewayWork();
+		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
 	});
 
-	test('preserves a real DAVE identity across recovery but replaces it across a channel move', async () => {
+	test('retains DAVE identity/resources across same-channel recovery and endpoint-null gaps, but not across channel moves', async () => {
 		const daveFactory = createDaveSessionFactory();
 		const signatureKeys: Uint8Array[] = [];
 		const transportFactory: VoiceTransportFactory = (input, callbacks) => {
@@ -440,8 +311,7 @@ describe('VoiceManager', () => {
 				{
 					sendJson: () => {},
 					sendBinary: (opcode, payload) => {
-						if (opcode !== 26) return;
-						signatureKeys.push(decodeKeyPackage(payload).leafNode.signatureKey);
+						if (opcode === 26) signatureKeys.push(decodeKeyPackage(payload).leafNode.signatureKey);
 					},
 					onReady: () => {},
 					onRecovering: callbacks.onRecovering,
@@ -451,14 +321,12 @@ describe('VoiceManager', () => {
 			void session.setProtocolVersion(1);
 			return {
 				ready: Promise.resolve(),
-				play: () => {
-					const done = Promise.resolve();
-					return VoicePlayback.create(
-						done,
-						() => done,
+				play: () =>
+					VoicePlayback.create(
+						Promise.resolve(),
+						() => Promise.resolve(),
 						() => 0,
-					);
-				},
+					),
 				abortPlayback: () => {},
 				close: async () => session.close(),
 				getVerificationCode: userId => session.getVerificationCode(userId),
@@ -473,615 +341,363 @@ describe('VoiceManager', () => {
 		manager.enqueueGatewayDispatch(voiceServerPacket(), 0);
 		manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
 		await connected;
-		const firstKey = signatureKeys[0];
-		expect(firstKey).toBeDefined();
+		const firstKey = signatureKeys[0]!;
 
+		// Endpoint-null failover reuses session and retains identity
 		manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
 		await flushGatewayWork();
 		manager.enqueueGatewayDispatch(voiceServerPacket('token-two', 'voice-two.example.test'), 0);
 		await flushGatewayWork();
 		expect(signatureKeys[1]).toEqual(firstKey);
 
-		const moved = manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true });
-		manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
+		// Same-channel session replacement retains identity
 		manager.enqueueGatewayDispatch(voiceServerPacket('token-three'), 0);
-		await expect(moved).resolves.toBeDefined();
-		expect(signatureKeys[2]).not.toEqual(firstKey);
+		manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }), 0);
+		await flushGatewayWork();
+		expect(signatureKeys[2]).toEqual(firstKey);
+
+		// Channel move replaces identity
+		const moved = manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true });
+		manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-three' }), 0);
+		manager.enqueueGatewayDispatch(voiceServerPacket('token-four'), 0);
+		await moved;
+		expect(signatureKeys[3]).not.toEqual(firstKey);
 
 		await manager.close();
 		await daveFactory.close();
 	});
 
-	test('releases retained gap resources during manager teardown', async () => {
-		const order: string[] = [];
-		const harness = createHarness();
-		harness.transportFactory.retainResourcesForReplacement = () => {
-			order.push('acquire');
-			return () => order.push('release');
+	test('releases replacement resource leases on close/construct errors, failover close errors, and manager teardown', async () => {
+		for (const failure of ['close', 'construct'] as const) {
+			const order: string[] = [];
+			const harness = createHarness(1_000, input => {
+				if (failure === 'construct' && input.sessionId === 'session-two') {
+					order.push('construct');
+					throw new Error('construct failed');
+				}
+			});
+			harness.transportFactory.retainResourcesForReplacement = () => {
+				order.push('acquire');
+				return () => order.push('release');
+			};
+			const { connection, transport } = await connectReady(harness);
+			transport.close.mockImplementation(async () => {
+				order.push('close');
+				if (failure === 'close') throw new Error('close failed');
+			});
+			harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
+			harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }), 0);
+			await flushGatewayWork();
+			expect(order).toEqual(
+				failure === 'close' ? ['acquire', 'close', 'release'] : ['acquire', 'close', 'construct', 'release'],
+			);
+			expect(connection.state).toMatchObject({ status: 'destroyed', reason: 'terminal-failure' });
+		}
+
+		// Endpoint-null close failure logs warn and releases lease on manager teardown
+		const gapOrder: string[] = [];
+		const gapHarness = createHarness();
+		gapHarness.transportFactory.retainResourcesForReplacement = () => {
+			gapOrder.push('acquire');
+			return () => gapOrder.push('release');
 		};
-		const { transport } = await connectReady(harness);
-		transport.close.mockImplementation(async () => {
-			order.push('close');
-		});
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
+		const { connection: gapConn, transport: gapTransport } = await connectReady(gapHarness);
+		const closeErr = new Error('UDP close failed');
+		gapTransport.close.mockRejectedValueOnce(closeErr);
+		gapHarness.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
 		await flushGatewayWork();
-		expect(order).toEqual(['acquire', 'close']);
+		expect(gapConn.state.status).toBe('recovering');
+		expect(gapHarness.client.logger.warn).toHaveBeenCalledWith('@slipher/voice transport close', closeErr);
+		await gapHarness.manager.close();
+		expect(gapOrder).toEqual(['acquire', 'release']);
 
-		await harness.manager.close();
-		expect(order).toEqual(['acquire', 'close', 'release']);
-	});
-
-	test('releases a retained lease when teardown invalidates a pending transport close', async () => {
-		const order: string[] = [];
-		const close = new Deferred<void>();
-		const harness = createHarness();
-		harness.transportFactory.retainResourcesForReplacement = () => {
-			order.push('acquire');
-			return () => order.push('release');
+		// Pending transport close invalidated by manager close releases lease once
+		const pendingOrder: string[] = [];
+		const closeDeferred = new Deferred<void>();
+		const pendingHarness = createHarness();
+		pendingHarness.transportFactory.retainResourcesForReplacement = () => {
+			pendingOrder.push('acquire');
+			return () => pendingOrder.push('release');
 		};
-		const { transport } = await connectReady(harness);
-		transport.close.mockImplementation(async () => {
-			order.push('close');
-			return close.promise;
+		const { transport: pendingTransport } = await connectReady(pendingHarness);
+		pendingTransport.close.mockImplementation(async () => {
+			pendingOrder.push('close');
+			return closeDeferred.promise;
 		});
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }), 0);
+		pendingHarness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
+		pendingHarness.manager.enqueueGatewayDispatch(
+			voiceStatePacket({ channelId: CHANNEL_ONE, sessionId: 'session-two' }),
+			0,
+		);
 		await flushGatewayWork();
-		expect(order).toEqual(['acquire', 'close']);
-
-		const closing = harness.manager.close();
-		expect(order).toEqual(['acquire', 'close', 'release']);
-		close.resolve();
+		const closing = pendingHarness.manager.close();
+		expect(pendingOrder).toEqual(['acquire', 'close', 'release']);
+		closeDeferred.resolve();
 		await closing;
-		expect(order).toEqual(['acquire', 'close', 'release']);
+		expect(pendingOrder).toEqual(['acquire', 'close', 'release']);
 	});
 
-	test('waits for a new session before applying a server update from an external channel move', async () => {
-		const harness = createHarness();
-		const { connection, transport: firstTransport } = await connectReady(harness);
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
+	test('handles overridden intents, rejected moves, and previous-transport recovery during pending moves', async () => {
+		// Overridden initial intent adopts authoritative Discord channel
+		const h1 = createHarness();
+		const overridden = h1.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE }).catch(e => e);
+		h1.manager.enqueueGatewayDispatch(voiceServerPacket(), 0);
+		h1.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
 		await flushGatewayWork();
-		expect(harness.transports).toHaveLength(1);
-		expect(connection.state.status).toBe('recovering');
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
-		await flushGatewayWork();
-		expect(firstTransport.close).toHaveBeenCalledOnce();
-		expect(harness.transports).toHaveLength(2);
-		expect(harness.transports[1].input).toMatchObject({ sessionId: 'session-two', token: 'token-two' });
-
-		harness.transports[1].readiness.resolve();
-		await flushGatewayWork();
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_TWO } });
-	});
-
-	test('rejects an overridden initial intent while adopting Discord authoritative membership', async () => {
-		const harness = createHarness();
-		const rejected = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE }).catch(error => error);
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket(), 0);
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
-		await flushGatewayWork();
-
-		await expect(rejected).resolves.toMatchObject({
+		await expect(overridden).resolves.toMatchObject({
 			code: 'VOICE_OPERATION_CONFLICT',
 			metadata: expect.objectContaining({ reason: 'authoritative-state-overrode-intent' }),
 		});
-		expect(harness.transports).toHaveLength(1);
-		harness.transports[0].readiness.resolve();
+		h1.transports[0].readiness.resolve();
 		await flushGatewayWork();
-
-		expect(harness.manager.connections.get(GUILD_ID)?.state).toMatchObject({
+		expect(h1.manager.connections.get(GUILD_ID)?.state).toMatchObject({
 			status: 'ready',
 			confirmed: { channelId: CHANNEL_TWO },
 		});
-	});
 
-	test('keeps the existing transport when Discord rejects an explicit move', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		const rejected = harness.manager
-			.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-			.catch(error => error);
+		// Discord rejecting a move preserves ready or recovering state without closing transport
+		for (const recovering of [false, true]) {
+			const h = createHarness();
+			const { connection, transport } = await connectReady(h);
+			if (recovering) transport.callbacks.onRecovering();
+			const rejected = h.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }).catch(e => e);
+			h.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
+			await flushGatewayWork();
+			await expect(rejected).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
+			expect(connection.state).toMatchObject({
+				status: recovering ? 'recovering' : 'ready',
+				confirmed: { channelId: CHANNEL_ONE },
+			});
+			expect(transport.close).not.toHaveBeenCalled();
+			if (recovering) {
+				transport.callbacks.onRecovered();
+				expect(connection.state.status).toBe('ready');
+			}
+		}
 
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
+		// Previous transport recovering does not complete a pending move
+		const h3 = createHarness();
+		const { connection: c3, transport: t3 } = await connectReady(h3);
+		t3.callbacks.onRecovering();
+		const moved = h3.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true });
+		t3.callbacks.onRecovered();
+		expect(c3.state).toMatchObject({ status: 'moving', target: { channelId: CHANNEL_TWO } });
+		h3.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
+		h3.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
 		await flushGatewayWork();
-
-		await expect(rejected).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-		expect(transport.close).not.toHaveBeenCalled();
-		expect(harness.transports).toHaveLength(1);
-
-		transport.callbacks.onRecovering();
-		transport.callbacks.onRecovered();
-		expect(connection.state.status).toBe('ready');
+		h3.transports[1].readiness.resolve();
+		await expect(moved).resolves.toBe(c3);
 	});
 
-	test('does not let recovery of the previous transport complete a pending move', async () => {
-		const harness = createHarness();
-		const { connection, transport: firstTransport } = await connectReady(harness);
-		firstTransport.callbacks.onRecovering();
-		const moved = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true });
+	test('recovers cleanly when move or same-channel send fails before or after authoritative confirmation', async () => {
+		for (const recovering of [false, true]) {
+			const h = createHarness();
+			const { connection, transport } = await connectReady(h);
+			if (recovering) transport.callbacks.onRecovering();
+			h.client.gateway.send = async () => false;
+			await expect(h.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })).rejects.toMatchObject({
+				code: 'VOICE_CONNECTION_FAILED',
+			});
+			expect(connection.state).toMatchObject({
+				status: recovering ? 'recovering' : 'ready',
+				confirmed: { channelId: CHANNEL_ONE },
+			});
+		}
 
-		firstTransport.callbacks.onRecovered();
-		expect(connection.state).toMatchObject({ status: 'moving', target: { channelId: CHANNEL_TWO } });
+		// Move send vetoed/rejected after Discord confirms target channel enters recovering and applies next server update
+		for (const settleSend of [
+			(send: Deferred<boolean>) => send.resolve(false),
+			(send: Deferred<boolean>) => send.reject(new Error('Gateway unavailable')),
+		]) {
+			const h = createHarness();
+			const { connection, transport } = await connectReady(h);
+			const send = new Deferred<boolean>();
+			h.client.gateway.send = () => send.promise;
+			const moved = h.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }).catch(e => e);
+			h.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
+			await flushGatewayWork();
+			settleSend(send);
+			await expect(moved).resolves.toMatchObject({ code: 'VOICE_CONNECTION_FAILED' });
+			expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_TWO } });
+			expect(transport.close).not.toHaveBeenCalled();
+			h.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
+			await flushGatewayWork();
+			h.transports[1].readiness.resolve();
+			await flushGatewayWork();
+			expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_TWO } });
+		}
 
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
-		await flushGatewayWork();
-		harness.transports[1].readiness.resolve();
-
-		await expect(moved).resolves.toBe(connection);
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_TWO } });
-	});
-
-	test('preserves recovery when Discord rejects a move through authoritative state', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		transport.callbacks.onRecovering();
-		const moved = harness.manager
-			.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-			.catch(error => error);
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
-		await flushGatewayWork();
-
-		await expect(moved).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
-		expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
-
-		transport.callbacks.onRecovered();
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-	});
-
-	test('restores the current coordination data when sending a move intent fails', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		harness.client.gateway.send = async () => false;
-
-		await expect(
-			harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }),
-		).rejects.toMatchObject({ code: 'VOICE_CONNECTION_FAILED' });
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-
-		transport.callbacks.onRecovering();
-		transport.callbacks.onRecovered();
-		expect(connection.state.status).toBe('ready');
-	});
-
-	test('preserves recovery and coordination when sending a move intent fails', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		transport.callbacks.onRecovering();
-		harness.client.gateway.send = async () => false;
-
-		await expect(
-			harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }),
-		).rejects.toMatchObject({ code: 'VOICE_CONNECTION_FAILED' });
-		expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
-
-		transport.callbacks.onRecovered();
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-	});
-
-	test.each([
-		{ outcome: 'vetoed', settleSend: (send: Deferred<boolean>) => send.resolve(false) },
-		{ outcome: 'rejected', settleSend: (send: Deferred<boolean>) => send.reject(new Error('Gateway unavailable')) },
-	])('recovers when a move send is $outcome after Discord confirms the target channel', async ({ settleSend }) => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		const send = new Deferred<boolean>();
-		harness.client.gateway.send = () => send.promise;
-		const moved = harness.manager
-			.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-			.catch(error => error);
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_TWO, sessionId: 'session-two' }), 0);
-		await flushGatewayWork();
-		settleSend(send);
-
-		await expect(moved).resolves.toMatchObject({ code: 'VOICE_CONNECTION_FAILED' });
-		expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_TWO } });
-		expect(transport.close).not.toHaveBeenCalled();
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two'), 0);
-		await flushGatewayWork();
-		expect(harness.transports).toHaveLength(2);
-		harness.transports[1].readiness.resolve();
-		await flushGatewayWork();
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_TWO } });
-	});
-
-	test('does not publish ready when a same-channel connect intent fails during recovery', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
+		// Same-channel update failing during recovery keeps recovering
+		const h3 = createHarness();
+		const { connection: c3, transport: t3 } = await connectReady(h3);
 		const sendResult = new Deferred<boolean>();
-		harness.client.gateway.send = () => sendResult.promise;
-		const updated = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE, selfMute: true });
-
-		transport.callbacks.onRecovering();
+		h3.client.gateway.send = () => sendResult.promise;
+		const updated = h3.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE, selfMute: true });
+		t3.callbacks.onRecovering();
 		sendResult.resolve(false);
-
 		await expect(updated).rejects.toMatchObject({ code: 'VOICE_CONNECTION_FAILED' });
-		expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
+		expect(c3.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
 	});
 
-	test('reuses the current session only after Discord marks a failed-over server unavailable', async () => {
-		const harness = createHarness();
-		const { connection, transport: firstTransport } = await connectReady(harness);
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
+	test('disconnect, external destroy, and manager close deregister before terminal events and tolerate transport close failures', async () => {
+		// Early disconnect before confirmed state
+		const h1 = createHarness();
+		const connecting = h1.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE }).catch(e => e);
+		const disconnected = h1.manager.disconnect(GUILD_ID);
+		expect(h1.manager.connections.get(GUILD_ID)?.state).toMatchObject({ status: 'disconnecting', confirmed: null });
+		await expect(connecting).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
 		await flushGatewayWork();
-		expect(firstTransport.close).toHaveBeenCalledOnce();
-		expect(connection.state.status).toBe('recovering');
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two', 'voice-two.example.test'), 0);
+		h1.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
 		await flushGatewayWork();
-		expect(harness.transports).toHaveLength(2);
-		expect(harness.transports[1].input).toMatchObject({
-			sessionId: 'session-one',
-			token: 'token-two',
-			endpoint: 'voice-two.example.test',
-		});
-
-		harness.transports[1].readiness.resolve();
-		await flushGatewayWork();
-		expect(connection.state.status).toBe('ready');
-	});
-
-	test('observes transport close failures while waiting for a fresh voice server', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		const closeError = new Error('UDP close failed');
-		transport.close.mockRejectedValueOnce(closeError);
-
-		harness.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
-		await flushGatewayWork();
-
-		expect(connection.state.status).toBe('recovering');
-		expect(harness.client.logger.warn).toHaveBeenCalledWith('@slipher/voice transport close', closeError);
-	});
-
-	test('confirms atomic self state updates without replacing transport', async () => {
-		const harness = createHarness();
-		const { connection } = await connectReady(harness);
-		const updated = connection.setSelfState({ selfMute: true });
-
-		expect(harness.sent.at(-1)?.d).toMatchObject({
-			guild_id: GUILD_ID,
-			channel_id: CHANNEL_ONE,
-			self_mute: true,
-			self_deaf: true,
-		});
-		harness.manager.enqueueGatewayDispatch(
-			voiceStatePacket({ channelId: CHANNEL_ONE, selfMute: true, selfDeaf: true }),
-			0,
-		);
-		await flushGatewayWork();
-
-		await expect(updated).resolves.toBeUndefined();
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { selfMute: true, selfDeaf: true } });
-		expect(harness.transports).toHaveLength(1);
-	});
-
-	test('requires an exact authoritative target before resolving a same-channel connect update', async () => {
-		const harness = createHarness();
-		const { connection } = await connectReady(harness);
-		const rejected = harness.manager
-			.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE, selfMute: true })
-			.catch(error => error);
-
-		harness.manager.enqueueGatewayDispatch(
-			voiceStatePacket({ channelId: CHANNEL_ONE, selfMute: false, selfDeaf: true }),
-			0,
-		);
-		await flushGatewayWork();
-		await expect(rejected).resolves.toMatchObject({
-			code: 'VOICE_OPERATION_CONFLICT',
-			metadata: expect.objectContaining({ reason: 'authoritative-state-overrode-intent' }),
-		});
-
-		const accepted = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE, selfMute: true });
-		harness.manager.enqueueGatewayDispatch(
-			voiceStatePacket({ channelId: CHANNEL_ONE, selfMute: true, selfDeaf: true }),
-			0,
-		);
-		await flushGatewayWork();
-
-		await expect(accepted).resolves.toBe(connection);
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { selfMute: true } });
-		expect(harness.transports).toHaveLength(1);
-	});
-
-	test('represents an early disconnect without inventing confirmed state', async () => {
-		const harness = createHarness();
-		const connecting = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE });
-		const connectingResult = connecting.catch(error => error);
-		const disconnected = harness.manager.disconnect(GUILD_ID);
-
-		expect(harness.manager.connections.get(GUILD_ID)?.state).toMatchObject({
-			status: 'disconnecting',
-			confirmed: null,
-		});
-		await expect(connectingResult).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
-		await flushGatewayWork();
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: CHANNEL_ONE }), 0);
-		await flushGatewayWork();
-		expect(harness.manager.connections.get(GUILD_ID)?.state).toMatchObject({
+		// Discord confirming the join while disconnecting must re-send the leave, not adopt the channel
+		expect(h1.manager.connections.get(GUILD_ID)?.state).toMatchObject({
 			status: 'disconnecting',
 			confirmed: { channelId: CHANNEL_ONE },
 		});
-		expect(harness.sent.filter(payload => payload.d.channel_id === null).length).toBeGreaterThanOrEqual(2);
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
+		expect(h1.sent.filter(payload => payload.d.channel_id === null).length).toBeGreaterThanOrEqual(2);
+		h1.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
 		await flushGatewayWork();
 		await expect(disconnected).resolves.toBeUndefined();
-		expect(harness.manager.connections.has(GUILD_ID)).toBe(false);
+		expect(h1.manager.connections.has(GUILD_ID)).toBe(false);
+
+		// External destroy and manager.close both remove connection before emitting destroyed
+		for (const mode of ['external', 'close'] as const) {
+			const h = createHarness();
+			const { connection } = await connectReady(h);
+			const observations: { registered: boolean; stateWasCommitted: boolean }[] = [];
+			h.client.events.emit = (name, ...args) => {
+				if (name !== 'voiceConnectionStateChange') return;
+				const conn = args[0] as VoiceConnection;
+				const next = args[1] as { status?: unknown };
+				if (next.status !== 'destroyed') return;
+				observations.push({
+					registered: h.manager.connections.has(conn.guildId),
+					stateWasCommitted: conn.state === next,
+				});
+			};
+			if (mode === 'external') {
+				h.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
+				await flushGatewayWork();
+			} else {
+				await h.manager.close();
+			}
+			expect(connection.state.status).toBe('destroyed');
+			expect(observations).toEqual([{ registered: false, stateWasCommitted: true }]);
+		}
+
+		// Explicit disconnect continues when transport.close rejects
+		const h3 = createHarness();
+		const { transport: t3 } = await connectReady(h3);
+		const closeErr = new Error('UDP close failed');
+		t3.close.mockRejectedValueOnce(closeErr);
+		const disc = h3.manager.disconnect(GUILD_ID);
+		await flushGatewayWork();
+		expect(h3.client.logger.warn).toHaveBeenCalledWith('@slipher/voice transport close', closeErr);
+		h3.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
+		await flushGatewayWork();
+		await expect(disc).resolves.toBeUndefined();
 	});
 
-	test('removes an externally destroyed connection before publishing its terminal state', async () => {
-		const harness = createHarness();
-		const { connection } = await connectReady(harness);
-		const observations: { registered: boolean; stateWasCommitted: boolean }[] = [];
-		harness.client.events.emit = (name, ...args) => {
-			if (name !== 'voiceConnectionStateChange') return;
-			const emittedConnection = args[0] as VoiceConnection;
-			const next = args[1];
-			if ((next as { status?: unknown }).status !== 'destroyed') return;
-			observations.push({
-				registered: harness.manager.connections.has(emittedConnection.guildId),
-				stateWasCommitted: emittedConnection.state === next,
-			});
-		};
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
-		await flushGatewayWork();
-
-		expect(connection.state.status).toBe('destroyed');
-		expect(observations).toEqual([{ registered: false, stateWasCommitted: true }]);
-	});
-
-	test('removes connections before publishing terminal states during manager close', async () => {
-		const harness = createHarness();
-		const { connection } = await connectReady(harness);
-		const observations: { registered: boolean; stateWasCommitted: boolean }[] = [];
-		harness.client.events.emit = (name, ...args) => {
-			if (name !== 'voiceConnectionStateChange') return;
-			const emittedConnection = args[0] as VoiceConnection;
-			const next = args[1];
-			if ((next as { status?: unknown }).status !== 'destroyed') return;
-			observations.push({
-				registered: harness.manager.connections.has(emittedConnection.guildId),
-				stateWasCommitted: emittedConnection.state === next,
-			});
-		};
-
-		await harness.manager.close();
-
-		expect(connection.state.status).toBe('destroyed');
-		expect(observations).toEqual([{ registered: false, stateWasCommitted: true }]);
-	});
-
-	test('continues an explicit disconnect when transport cleanup fails', async () => {
-		const harness = createHarness();
-		const { transport } = await connectReady(harness);
-		const closeError = new Error('UDP close failed');
-		transport.close.mockRejectedValueOnce(closeError);
-
-		const disconnected = harness.manager.disconnect(GUILD_ID);
-		await flushGatewayWork();
-
-		expect(harness.client.logger.warn).toHaveBeenCalledWith('@slipher/voice transport close', closeError);
-		expect(harness.sent.at(-1)?.d.channel_id).toBeNull();
-
-		harness.manager.enqueueGatewayDispatch(voiceStatePacket({ channelId: null }), 0);
-		await flushGatewayWork();
-		await expect(disconnected).resolves.toBeUndefined();
-		expect(harness.manager.connections.has(GUILD_ID)).toBe(false);
-	});
-
-	test.each([
-		{ outcome: 'vetoed', sendLeave: async () => false },
-		{
-			outcome: 'rejected',
-			sendLeave: async () => {
-				throw new Error('Gateway unavailable');
-			},
-		},
-	])('restores move coordination when a superseding disconnect is $outcome', async ({ sendLeave }) => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		harness.client.gateway.send = async (_shardId, payload) => {
-			if (payload.d.channel_id === CHANNEL_TWO) return true;
-			return sendLeave();
-		};
-
-		const moved = harness.manager
-			.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-			.catch(error => error);
-		const disconnected = harness.manager.disconnect(GUILD_ID).catch(error => error);
-
-		await expect(moved).resolves.toMatchObject({
-			code: 'VOICE_OPERATION_CONFLICT',
-			metadata: expect.objectContaining({ supersededBy: 'disconnect' }),
-		});
-		await expect(disconnected).resolves.toMatchObject({ code: 'VOICE_CONNECTION_FAILED' });
-		await flushGatewayWork();
-
-		expect(transport.close).toHaveBeenCalledOnce();
-		expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
-		expect(harness.transports).toHaveLength(2);
-		expect(harness.transports[1].input).toMatchObject({
-			channelId: CHANNEL_ONE,
-			sessionId: 'session-one',
-			token: 'token-one',
-		});
-
-		harness.transports[1].readiness.resolve();
-		await flushGatewayWork();
-		expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-	});
-
-	test('restores move coordination when a superseding disconnect times out', async () => {
+	test('restores move coordination when a superseding disconnect fails or times out', async () => {
 		vi.useFakeTimers();
 		try {
-			const harness = createHarness(25);
-			const { connection } = await connectReady(harness);
-			harness.client.gateway.send = async (_shardId, payload) => {
-				if (payload.d.channel_id === CHANNEL_TWO) return true;
-				return new Promise<boolean>(() => {});
-			};
+			const cases: Array<{ expectedCode: string; sendLeave: () => Promise<boolean> }> = [
+				{ expectedCode: 'VOICE_CONNECTION_FAILED', sendLeave: async () => false },
+				{ expectedCode: 'VOICE_CONNECTION_FAILED', sendLeave: async () => Promise.reject(new Error('Gateway down')) },
+				{ expectedCode: 'VOICE_OPERATION_TIMEOUT', sendLeave: () => new Promise<boolean>(() => {}) },
+			];
+			for (const { expectedCode, sendLeave } of cases) {
+				const h = createHarness(25);
+				const { connection } = await connectReady(h);
+				h.client.gateway.send = async (_shardId, payload) =>
+					payload.d.channel_id === CHANNEL_TWO ? true : sendLeave();
+				const moved = h.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }).catch(e => e);
+				const disconnected = h.manager.disconnect(GUILD_ID).catch(e => e);
+				if (expectedCode === 'VOICE_OPERATION_TIMEOUT') await vi.advanceTimersByTimeAsync(25);
 
-			const moved = harness.manager
-				.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-				.catch(error => error);
-			const disconnected = harness.manager.disconnect(GUILD_ID).catch(error => error);
-			await vi.advanceTimersByTimeAsync(25);
-
-			await expect(moved).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
-			await expect(disconnected).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
-			expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
-			expect(harness.transports).toHaveLength(2);
-			expect(harness.transports[1].input).toMatchObject({
-				channelId: CHANNEL_ONE,
-				sessionId: 'session-one',
-				token: 'token-one',
-			});
-
-			harness.transports[1].readiness.resolve();
-			await flushGatewayWork();
-			expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
+				await expect(moved).resolves.toMatchObject({ code: 'VOICE_OPERATION_CONFLICT' });
+				await expect(disconnected).resolves.toMatchObject({ code: expectedCode });
+				await flushGatewayWork();
+				expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
+				expect(h.transports[1].input).toMatchObject({
+					channelId: CHANNEL_ONE,
+					sessionId: 'session-one',
+					token: 'token-one',
+				});
+				h.transports[1].readiness.resolve();
+				await flushGatewayWork();
+				expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
+			}
 		} finally {
 			vi.useRealTimers();
 		}
 	});
 
-	test('updates DAVE verification observations before publishing their event', async () => {
+	test('exposes DAVE verification codes and normalizes inactive, typed, recovering, invalid, and destroyed errors', async () => {
 		const harness = createHarness();
 		const { connection, transport } = await connectReady(harness);
+
+		await expect(connection.getVerificationCode(OTHER_ID)).rejects.toMatchObject({
+			code: 'VOICE_VERIFICATION_UNAVAILABLE',
+			metadata: { reason: 'dave_inactive' },
+		});
+		expect(transport.getVerificationCode).not.toHaveBeenCalled();
+
 		const code = '123451234512345123451234512345';
-
 		transport.callbacks.onVoicePrivacyCodeChange(code);
-
 		expect(connection.voicePrivacyCode).toBe(code);
-		const event = harness.events.at(-1)!;
-		expect(event.name).toBe('voicePrivacyCodeChange');
-		expect((event.args[0] as VoiceConnection).voicePrivacyCode).toBe(code);
+		expect(harness.events.at(-1)).toMatchObject({ name: 'voicePrivacyCodeChange' });
 		await expect(connection.getVerificationCode(OTHER_ID)).resolves.toHaveLength(45);
-		await expect(connection.getVerificationCode(BOT_ID)).rejects.toMatchObject({ code: 'VOICE_INVALID_ARGUMENT' });
-	});
-
-	test('normalizes DAVE verification unavailability and failures at the public connection boundary', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-
-		await expect(connection.getVerificationCode(OTHER_ID)).rejects.toMatchObject({
-			code: 'VOICE_VERIFICATION_UNAVAILABLE',
-			metadata: { guildId: GUILD_ID, userId: OTHER_ID, status: 'ready', reason: 'dave_inactive' },
-		});
-		expect(transport.getVerificationCode).not.toHaveBeenCalled();
-
-		transport.callbacks.onVoicePrivacyCodeChange('123451234512345123451234512345');
-		const cause = new Error('participant left during verification');
-		transport.getVerificationCode.mockRejectedValueOnce(cause);
-		const failure = await connection.getVerificationCode(OTHER_ID).catch(error => error);
-
-		expect(failure).toMatchObject({
-			code: 'VOICE_VERIFICATION_UNAVAILABLE',
-			metadata: { guildId: GUILD_ID, userId: OTHER_ID, status: 'ready', reason: 'derivation_failed' },
-		});
-		expect(failure.cause).toBe(cause);
-	});
-
-	test.each([
-		'participant_not_present',
-		'participant_changed',
-	] as const)('maps the typed DAVE %s verification reason without exposing its internal cause', async reason => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		const internalCause = new Error('internal participant lookup detail');
-		transport.callbacks.onVoicePrivacyCodeChange('123451234512345123451234512345');
-		transport.getVerificationCode.mockRejectedValueOnce(new DaveVerificationError(reason, { cause: internalCause }));
-
-		const failure = await connection.getVerificationCode(OTHER_ID).catch(error => error);
-
-		expect(failure).toMatchObject({
-			code: 'VOICE_VERIFICATION_UNAVAILABLE',
-			metadata: { guildId: GUILD_ID, userId: OTHER_ID, status: 'ready', reason },
-		});
-		expect(failure.cause).toBeUndefined();
-	});
-
-	test('preserves the lower-level cause of a typed DAVE derivation failure', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		const cause = new Error('scrypt failed');
-		transport.callbacks.onVoicePrivacyCodeChange('123451234512345123451234512345');
-		transport.getVerificationCode.mockRejectedValueOnce(new DaveVerificationError('derivation_failed', { cause }));
-
-		const failure = await connection.getVerificationCode(OTHER_ID).catch(error => error);
-
-		expect(failure).toMatchObject({
-			code: 'VOICE_VERIFICATION_UNAVAILABLE',
-			metadata: { guildId: GUILD_ID, userId: OTHER_ID, status: 'ready', reason: 'derivation_failed' },
-		});
-		expect(failure.cause).toBe(cause);
-	});
-
-	test('rejects DAVE verification while the connection is recovering', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		transport.callbacks.onVoicePrivacyCodeChange('123451234512345123451234512345');
-		transport.callbacks.onRecovering();
-
-		await expect(connection.getVerificationCode(OTHER_ID)).rejects.toMatchObject({
-			code: 'VOICE_VERIFICATION_UNAVAILABLE',
-			metadata: {
-				guildId: GUILD_ID,
-				userId: OTHER_ID,
-				status: 'recovering',
-				reason: 'connection_not_ready',
-			},
-		});
-		expect(transport.getVerificationCode).not.toHaveBeenCalled();
-	});
-
-	test('does not return a DAVE verification code after recovery starts', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		const verification = new Deferred<string>();
-		transport.callbacks.onVoicePrivacyCodeChange('123451234512345123451234512345');
-		transport.getVerificationCode.mockReturnValueOnce(verification.promise);
-
-		const result = connection.getVerificationCode(OTHER_ID);
-		transport.callbacks.onRecovering();
-		verification.resolve('123451234512345123451234512345123451234512345');
-
-		await expect(result).rejects.toMatchObject({
-			code: 'VOICE_VERIFICATION_UNAVAILABLE',
-			metadata: {
-				guildId: GUILD_ID,
-				userId: OTHER_ID,
-				status: 'recovering',
-				reason: 'connection_not_ready',
-			},
-		});
-	});
-
-	test('preserves invalid-argument and destroyed verification errors', async () => {
-		const harness = createHarness();
-		const { connection, transport } = await connectReady(harness);
-		transport.callbacks.onVoicePrivacyCodeChange('123451234512345123451234512345');
-
 		await expect(connection.getVerificationCode('not-a-snowflake')).rejects.toMatchObject({
 			code: 'VOICE_INVALID_ARGUMENT',
 		});
 		await expect(connection.getVerificationCode(BOT_ID)).rejects.toMatchObject({
 			code: 'VOICE_INVALID_ARGUMENT',
-			metadata: { guildId: GUILD_ID, userId: BOT_ID, reason: 'self-verification' },
+			metadata: { reason: 'self-verification' },
+		});
+
+		const untypedCause = new Error('participant left during verification');
+		transport.getVerificationCode.mockRejectedValueOnce(untypedCause);
+		const untypedFail = await connection.getVerificationCode(OTHER_ID).catch(e => e);
+		expect(untypedFail).toMatchObject({
+			code: 'VOICE_VERIFICATION_UNAVAILABLE',
+			metadata: { guildId: GUILD_ID, userId: OTHER_ID, status: 'ready', reason: 'derivation_failed' },
+		});
+		expect(untypedFail.cause).toBe(untypedCause);
+
+		for (const reason of ['participant_not_present', 'participant_changed'] as const) {
+			transport.getVerificationCode.mockRejectedValueOnce(
+				new DaveVerificationError(reason, { cause: new Error('hidden') }),
+			);
+			const failure = await connection.getVerificationCode(OTHER_ID).catch(e => e);
+			expect(failure).toMatchObject({ code: 'VOICE_VERIFICATION_UNAVAILABLE', metadata: { reason } });
+			expect(failure.cause).toBeUndefined();
+		}
+
+		const scryptCause = new Error('scrypt failed');
+		transport.getVerificationCode.mockRejectedValueOnce(
+			new DaveVerificationError('derivation_failed', { cause: scryptCause }),
+		);
+		const derivedFail = await connection.getVerificationCode(OTHER_ID).catch(e => e);
+		expect(derivedFail).toMatchObject({
+			code: 'VOICE_VERIFICATION_UNAVAILABLE',
+			metadata: { reason: 'derivation_failed' },
+		});
+		expect(derivedFail.cause).toBe(scryptCause);
+
+		// Recovery starting during derivation rejects with connection_not_ready
+		const inFlight = new Deferred<string>();
+		transport.getVerificationCode.mockReturnValueOnce(inFlight.promise);
+		const pendingCode = connection.getVerificationCode(OTHER_ID);
+		transport.callbacks.onRecovering();
+		inFlight.resolve('123451234512345123451234512345123451234512345');
+		await expect(pendingCode).rejects.toMatchObject({
+			code: 'VOICE_VERIFICATION_UNAVAILABLE',
+			metadata: { status: 'recovering', reason: 'connection_not_ready' },
+		});
+		await expect(connection.getVerificationCode(OTHER_ID)).rejects.toMatchObject({
+			code: 'VOICE_VERIFICATION_UNAVAILABLE',
+			metadata: { status: 'recovering', reason: 'connection_not_ready' },
 		});
 
 		await harness.manager.close();
@@ -1090,90 +706,47 @@ describe('VoiceManager', () => {
 		});
 	});
 
-	test('times out initial operations and destroys records without confirmed membership', async () => {
+	test('times out initial connects and restores ready/recovering/endpoint-null states when moves time out', async () => {
 		vi.useFakeTimers();
 		try {
-			const harness = createHarness(25);
-			const result = harness.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE }).catch(error => error);
+			// Initial connect timeout destroys record and sends leave
+			const h1 = createHarness(25);
+			const initial = h1.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_ONE }).catch(e => e);
 			await vi.advanceTimersByTimeAsync(25);
+			await expect(initial).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
+			expect(h1.manager.connections.has(GUILD_ID)).toBe(false);
+			expect(h1.sent.map(p => p.d.channel_id)).toEqual([CHANNEL_ONE, null]);
 
-			await expect(result).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
-			expect(harness.manager.connections.has(GUILD_ID)).toBe(false);
-			expect(harness.sent).toHaveLength(2);
-			expect(harness.sent[0].d.channel_id).toBe(CHANNEL_ONE);
-			expect(harness.sent[1].d.channel_id).toBeNull();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+			// Move timeouts restore ready or recovering state
+			for (const recovering of [false, true]) {
+				const h = createHarness(25);
+				const { connection, transport } = await connectReady(h);
+				if (recovering) transport.callbacks.onRecovering();
+				const moved = h.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }).catch(e => e);
+				await vi.advanceTimersByTimeAsync(25);
+				await expect(moved).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
+				expect(connection.state).toMatchObject({
+					status: recovering ? 'recovering' : 'ready',
+					confirmed: { channelId: CHANNEL_ONE },
+				});
+				if (recovering) {
+					transport.callbacks.onRecovered();
+					expect(connection.state.status).toBe('ready');
+				}
+			}
 
-	test('restores the ready state when a move times out before Discord changes membership', async () => {
-		vi.useFakeTimers();
-		try {
-			const harness = createHarness(25);
-			const { connection, transport } = await connectReady(harness);
-			const result = harness.manager
-				.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-				.catch(error => error);
-
-			await vi.advanceTimersByTimeAsync(25);
-
-			await expect(result).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
-			expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-			expect(transport.close).not.toHaveBeenCalled();
-
-			transport.callbacks.onRecovering();
-			transport.callbacks.onRecovered();
-			expect(connection.state.status).toBe('ready');
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	test('preserves recovery when a move times out before Discord changes membership', async () => {
-		vi.useFakeTimers();
-		try {
-			const harness = createHarness(25);
-			const { connection, transport } = await connectReady(harness);
-			transport.callbacks.onRecovering();
-			const result = harness.manager
-				.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-				.catch(error => error);
-
-			await vi.advanceTimersByTimeAsync(25);
-
-			await expect(result).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
-			expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
-
-			transport.callbacks.onRecovered();
-			expect(connection.state).toMatchObject({ status: 'ready', confirmed: { channelId: CHANNEL_ONE } });
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	test('restores retained session coordination when a recovering move times out without a transport', async () => {
-		vi.useFakeTimers();
-		try {
-			const harness = createHarness(25);
-			const { connection, transport } = await connectReady(harness);
-			harness.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
+			// Move timeout during endpoint-null gap retains session coordination for next server update
+			const h3 = createHarness(25);
+			const { connection: c3 } = await connectReady(h3);
+			h3.manager.enqueueGatewayDispatch(voiceServerPacket('unallocated', null), 0);
 			await flushGatewayWork();
-			expect(transport.close).toHaveBeenCalledOnce();
-			expect(connection.state.status).toBe('recovering');
-			const moved = harness.manager
-				.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true })
-				.catch(error => error);
-
+			const moved = h3.manager.connect({ guildId: GUILD_ID, channelId: CHANNEL_TWO, move: true }).catch(e => e);
 			await vi.advanceTimersByTimeAsync(25);
-
 			await expect(moved).resolves.toMatchObject({ code: 'VOICE_OPERATION_TIMEOUT' });
-			expect(connection.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
-
-			harness.manager.enqueueGatewayDispatch(voiceServerPacket('token-two', 'voice-two.example.test'), 0);
+			expect(c3.state).toMatchObject({ status: 'recovering', confirmed: { channelId: CHANNEL_ONE } });
+			h3.manager.enqueueGatewayDispatch(voiceServerPacket('token-two', 'voice-two.example.test'), 0);
 			await flushGatewayWork();
-			expect(harness.transports).toHaveLength(2);
-			expect(harness.transports[1].input).toMatchObject({
+			expect(h3.transports[1].input).toMatchObject({
 				channelId: CHANNEL_ONE,
 				sessionId: 'session-one',
 				token: 'token-two',

@@ -1,72 +1,138 @@
-import { AttachmentBuilder, Command, type CommandContext, Declare } from 'seyfert';
+import { AttachmentBuilder, Command, type CommandContext, Declare, MessageFlags } from 'seyfert';
 import { describe, expect, test } from 'vitest';
 import { createMockBot } from '../../src/bot/bot';
 import { apiUser } from '../../src/bot/payloads';
 import { DiscordErrors } from '../../src/bot/rest';
 import { normalizeFile } from '../../src/bot/state';
 import { mockWorld } from '../../src/bot/world';
-import { expectDiscordError } from './_setup';
+import { expectDiscordError, seedGuildFixture } from './_setup';
 
-describe('message attachments', () => {
-	test('a command attaching a file lands the attachment metadata in the message view', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'att-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'att-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'att-chan' });
+describe('message attachments, refs and references', () => {
+	test('uploading, clearing attachments, fileViews, and url-backed normalizeFile', async () => {
+		const { world, guild, actor, channel } = seedGuildFixture('att');
 
-		@Declare({ name: 'upload', description: 'attaches a file' })
-		class Upload extends Command {
+		@Declare({ name: 'upload-flow', description: 'attaches, clears, and replies with a file' })
+		class UploadFlow extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.client.messages.write(channel.id, {
 					content: 'see file',
 					files: [new AttachmentBuilder().setName('report.pdf').setFile('buffer', Buffer.from('x'))],
 				});
-				await ctx.write({ content: 'done' });
+				const cleared = await ctx.client.messages.write(channel.id, {
+					files: [new AttachmentBuilder().setName('a.png').setFile('buffer', Buffer.from('x'))],
+				});
+				await ctx.client.messages.edit(cleared.id, channel.id, { attachments: [] });
+				await ctx.write({
+					content: 'here you go',
+					files: [new AttachmentBuilder().setName('report.csv').setFile('buffer', Buffer.from('id,name\n1,ada'))],
+				});
 			}
 		}
 
-		const bot = await createMockBot({ commands: [Upload], world });
-		await bot.slash({ name: 'upload', guildId: guild.id, channel, user: actor.user });
-		const sent = bot.world.all.message({ channelId: channel.id }).find(message => message.content === 'see file');
+		await using bot = await createMockBot({ commands: [UploadFlow], world });
+		const result = await bot.slash({ name: 'upload-flow', guildId: guild.id, channel, user: actor.user });
+
+		const messages = bot.world.all.message({ channelId: channel.id });
+		const sent = messages.find(message => message.content === 'see file');
 		expect(sent?.attachments).toHaveLength(1);
 		expect(sent?.attachments[0]).toMatchObject({ filename: 'report.pdf' });
 		expect(sent?.attachments[0]?.url).toBeDefined();
-		await bot.close();
+		expect(messages.find(message => message.attachments.length === 0 && message.content === '')).toBeDefined();
+
+		expect(result.fileViews).toHaveLength(1);
+		expect(result.fileViews[0]).toMatchObject({
+			filename: 'report.csv',
+			size: Buffer.byteLength('id,name\n1,ada'),
+		});
+		expect(String(result.fileViews[0]?.data)).toBe('id,name\n1,ada');
+		expect(result.files).toHaveLength(1);
+
+		const urlView = normalizeFile(
+			new AttachmentBuilder().setName('remote.png').setFile('url', 'https://cdn.example.com/a.png'),
+		);
+		expect(urlView).toMatchObject({ filename: 'remote.png', data: 'https://cdn.example.com/a.png' });
+		expect(urlView.size).toBeUndefined();
 	});
 
-	test('editing attachments replaces the retained set', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'att-edit-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'att-edit-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'att-edit-chan' });
+	test('attachment:// refs validate embed images and V2 accessories while allowing uploaded files and literal copy', async () => {
+		const { world, guild, actor, channel } = seedGuildFixture('att-ref');
 
-		@Declare({ name: 'reupload', description: 'attaches then clears' })
-		class Reupload extends Command {
+		@Declare({ name: 'broken-image', description: 'missing embed file' })
+		class BrokenImage extends Command {
 			async run(ctx: CommandContext) {
-				const msg = await ctx.client.messages.write(channel.id, {
-					files: [new AttachmentBuilder().setName('a.png').setFile('buffer', Buffer.from('x'))],
-				});
-				await ctx.client.messages.edit(msg.id, channel.id, { attachments: [] });
-				await ctx.write({ content: 'done' });
+				await ctx.write({ embeds: [{ title: 'Logo', image: { url: 'attachment://logo.png' } }] });
 			}
 		}
 
-		const bot = await createMockBot({ commands: [Reupload], world });
-		await bot.slash({ name: 'reupload', guildId: guild.id, channel, user: actor.user });
-		const messages = bot.world.all.message({ channelId: channel.id });
-		const edited = messages.find(message => message.attachments.length === 0 && message.content === '');
-		expect(edited).toBeDefined();
-		await bot.close();
+		@Declare({ name: 'good-image', description: 'uploaded embed file' })
+		class GoodImage extends Command {
+			async run(ctx: CommandContext) {
+				await ctx.write({
+					embeds: [{ title: 'Logo', image: { url: 'attachment://logo.png' } }],
+					files: [{ filename: 'logo.png', data: Buffer.from('png') }],
+				});
+			}
+		}
+
+		@Declare({ name: 'literal-copy', description: 'literal attachment string outside media urls' })
+		class LiteralCopy extends Command {
+			async run(ctx: CommandContext) {
+				await ctx.write({
+					content: 'Mention attachment://logo.png in copy',
+					components: [
+						{
+							type: 1,
+							components: [{ type: 2, style: 1, custom_id: 'literal', label: 'attachment://logo.png' }],
+						},
+					],
+				});
+			}
+		}
+
+		@Declare({ name: 'broken-accessory', description: 'missing V2 accessory file' })
+		class BrokenAccessory extends Command {
+			async run(ctx: CommandContext) {
+				await ctx.write({
+					flags: MessageFlags.IsComponentsV2,
+					components: [
+						{
+							type: 9,
+							components: [{ type: 10, content: 'Logo' }],
+							accessory: { type: 11, media: { url: 'attachment://logo.png' } },
+						},
+					],
+				});
+			}
+		}
+
+		await using bot = await createMockBot({
+			commands: [BrokenImage, GoodImage, LiteralCopy, BrokenAccessory],
+			world,
+		});
+		const target = { guildId: guild.id, channel, user: actor.user };
+
+		await expectDiscordError(
+			bot.slash({ name: 'broken-image', ...target }),
+			DiscordErrors.InvalidFormBody,
+			/attachment:\/\/logo\.png/,
+		);
+		await expectDiscordError(
+			bot.slash({ name: 'broken-accessory', ...target }),
+			DiscordErrors.InvalidFormBody,
+			/attachment:\/\/logo\.png/,
+		);
+		expect((await bot.slash({ name: 'good-image', ...target })).embedView?.title).toBe('Logo');
+		await expect(bot.slash({ name: 'literal-copy', ...target })).resolves.toMatchObject({
+			content: 'Mention attachment://logo.png in copy',
+		});
 	});
 
-	test('editing a channel message rejects attachment refs without a same-request file', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'att-ref-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'att-ref-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'att-ref-chan' });
+	test('editing channel messages and @original enforces same-request files for attachment:// refs', async () => {
+		const { world, guild, actor, channel } = seedGuildFixture('edit-att');
+		let editedId: string | undefined;
 
-		@Declare({ name: 'edit-ref', description: 'edits with a missing attachment ref' })
-		class EditRef extends Command {
+		@Declare({ name: 'edit-bad', description: 'channel edit missing attachment' })
+		class EditBad extends Command {
 			async run(ctx: CommandContext) {
 				const msg = await ctx.client.messages.write(channel.id, { content: 'before' });
 				await ctx.client.messages.edit(msg.id, channel.id, {
@@ -75,24 +141,8 @@ describe('message attachments', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [EditRef], world });
-		await expectDiscordError(
-			bot.slash({ name: 'edit-ref', guildId: guild.id, channel, user: actor.user }),
-			DiscordErrors.InvalidFormBody,
-			/references attachment:\/\/missing\.png/,
-		);
-		await bot.close();
-	});
-
-	test('editing a channel message accepts attachment refs backed by a same-request file', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'att-ref-ok-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'att-ref-ok-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'att-ref-ok-chan' });
-		let editedId: string | undefined;
-
-		@Declare({ name: 'edit-ref-ok', description: 'edits with a valid attachment ref' })
-		class EditRefOk extends Command {
+		@Declare({ name: 'edit-ok', description: 'channel edit with attachment' })
+		class EditOk extends Command {
 			async run(ctx: CommandContext) {
 				const msg = await ctx.client.messages.write(channel.id, { content: 'before' });
 				editedId = msg.id;
@@ -104,37 +154,16 @@ describe('message attachments', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [EditRefOk], world });
-		await expect(
-			bot.slash({ name: 'edit-ref-ok', guildId: guild.id, channel, user: actor.user }),
-		).resolves.toMatchObject({ content: 'done' });
-		expect(bot.world.query.message({ channelId: channel.id, id: editedId ?? '' })?.embeds[0]?.image?.url).toBe(
-			'attachment://logo.png',
-		);
-		await bot.close();
-	});
-
-	test('editing @original rejects attachment refs without a same-request file', async () => {
-		@Declare({ name: 'original-ref', description: 'edits original with a missing attachment ref' })
-		class OriginalRef extends Command {
+		@Declare({ name: 'orig-bad', description: '@original edit missing attachment' })
+		class OrigBad extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.deferReply();
 				await ctx.editResponse({ embeds: [{ image: { url: 'attachment://missing.png' } }] });
 			}
 		}
 
-		const bot = await createMockBot({ commands: [OriginalRef] });
-		await expectDiscordError(
-			bot.slash({ name: 'original-ref' }),
-			DiscordErrors.InvalidFormBody,
-			/references attachment:\/\/missing\.png/,
-		);
-		await bot.close();
-	});
-
-	test('editing @original accepts attachment refs backed by a same-request file', async () => {
-		@Declare({ name: 'original-ref-ok', description: 'edits original with a valid attachment ref' })
-		class OriginalRefOk extends Command {
+		@Declare({ name: 'orig-ok', description: '@original edit with attachment' })
+		class OrigOk extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.deferReply();
 				await ctx.editResponse({
@@ -144,71 +173,67 @@ describe('message attachments', () => {
 			}
 		}
 
-		const bot = await createMockBot({ commands: [OriginalRefOk] });
-		const result = await bot.slash({ name: 'original-ref-ok' });
-		const edit = result.edits[0] as { embeds?: { image?: { url?: string } }[] } | undefined;
-		expect(edit?.embeds?.[0]?.image?.url).toBe('attachment://logo.png');
-		await bot.close();
-	});
-});
+		await using bot = await createMockBot({ commands: [EditBad, EditOk, OrigBad, OrigOk], world });
+		const target = { guildId: guild.id, channel, user: actor.user };
 
-describe('message references (replies and forwards)', () => {
-	test('a reply records the reference and resolves the referenced message', async () => {
+		await expectDiscordError(
+			bot.slash({ name: 'edit-bad', ...target }),
+			DiscordErrors.InvalidFormBody,
+			/references attachment:\/\/missing\.png/,
+		);
+		await expect(bot.slash({ name: 'edit-ok', ...target })).resolves.toMatchObject({ content: 'done' });
+		expect(bot.world.query.message({ channelId: channel.id, id: editedId ?? '' })?.embeds[0]?.image?.url).toBe(
+			'attachment://logo.png',
+		);
+
+		await expectDiscordError(
+			bot.slash({ name: 'orig-bad', ...target }),
+			DiscordErrors.InvalidFormBody,
+			/references attachment:\/\/missing\.png/,
+		);
+		const origResult = await bot.slash({ name: 'orig-ok', ...target });
+		const edit = origResult.edits[0] as { embeds?: { image?: { url?: string } }[] } | undefined;
+		expect(edit?.embeds?.[0]?.image?.url).toBe('attachment://logo.png');
+	});
+
+	test('replies resolve referencedMessage and forwards record a snapshot', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'ref-guild' });
 		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'ref-actor' }) });
 		const channel = world.registerChannel(guild.id, { id: 'ref-chan' });
 		world.registerMessage(channel.id, { id: 'target-msg', content: 'original' });
 
-		@Declare({ name: 'reply', description: 'replies to a message' })
-		class Reply extends Command {
+		@Declare({ name: 'reply-and-forward', description: 'replies and forwards' })
+		class ReplyAndForward extends Command {
 			async run(ctx: CommandContext) {
 				await ctx.client.messages.write(channel.id, {
 					content: 'replying',
 					message_reference: { message_id: 'target-msg', channel_id: channel.id },
 				});
-				await ctx.write({ content: 'done' });
+				const forwarded = await ctx.client.messages.write(channel.id, {
+					message_reference: { type: 1, message_id: 'target-msg', channel_id: channel.id },
+				});
+				await ctx.write({ content: forwarded.id });
 			}
 		}
 
-		const bot = await createMockBot({ commands: [Reply], world });
-		await bot.slash({ name: 'reply', guildId: guild.id, channel, user: actor.user });
+		await using bot = await createMockBot({ commands: [ReplyAndForward], world });
+		const res = await bot.slash({ name: 'reply-and-forward', guildId: guild.id, channel, user: actor.user });
+
 		const reply = bot.world.all.message({ channelId: channel.id }).find(message => message.content === 'replying');
 		expect(reply?.reference?.messageId).toBe('target-msg');
 		expect(reply?.referencedMessage?.content).toBe('original');
-		await bot.close();
-	});
 
-	test('a forward records a snapshot of the referenced message', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild({ id: 'fwd-guild' });
-		const actor = world.registerMember(guild.id, { user: apiUser({ id: 'fwd-actor' }) });
-		const channel = world.registerChannel(guild.id, { id: 'fwd-chan' });
-		world.registerMessage(channel.id, { id: 'fwd-target', content: 'forward me' });
-
-		@Declare({ name: 'forward', description: 'forwards a message' })
-		class Forward extends Command {
-			async run(ctx: CommandContext) {
-				const sent = await ctx.client.messages.write(channel.id, {
-					message_reference: { type: 1, message_id: 'fwd-target', channel_id: channel.id },
-				});
-				await ctx.write({ content: sent.id });
-			}
-		}
-
-		const bot = await createMockBot({ commands: [Forward], world });
-		const res = await bot.slash({ name: 'forward', guildId: guild.id, channel, user: actor.user });
-		const view = bot.world.query.message({ channelId: channel.id, id: res.content ?? '' });
-		expect(view?.reference?.type).toBe(1);
-		expect(view?.snapshots[0]?.content).toBe('forward me');
-		await bot.close();
+		const forwarded = bot.world.query.message({ channelId: channel.id, id: res.content ?? '' });
+		expect(forwarded?.reference?.type).toBe(1);
+		expect(forwarded?.snapshots[0]?.content).toBe('original');
 	});
 
 	test('a missing message reference is rejected unless fail_if_not_exists is false', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild({ id: 'missing-ref-guild' });
 		const channel = world.registerChannel(guild.id, { id: 'missing-ref-chan' });
-		const bot = await createMockBot({ world });
+		await using bot = await createMockBot({ world });
 
 		await expectDiscordError(
 			bot.rest.request('POST', `/channels/${channel.id}/messages`, {
@@ -229,43 +254,5 @@ describe('message references (replies and forwards)', () => {
 				},
 			}),
 		).resolves.toBeDefined();
-		await bot.close();
-	});
-});
-
-describe('outgoing files are readable without a cast', () => {
-	test('fileViews parses what the command handed to write()', async () => {
-		@Declare({ name: 'export-csv', description: 'replies with a generated file' })
-		class ExportCsv extends Command {
-			async run(ctx: CommandContext) {
-				await ctx.write({
-					content: 'here you go',
-					files: [new AttachmentBuilder().setName('report.csv').setFile('buffer', Buffer.from('id,name\n1,ada'))],
-				});
-			}
-		}
-
-		await using bot = await createMockBot({ commands: [ExportCsv] });
-		const result = await bot.slash({ name: 'export-csv' });
-
-		expect(result.fileViews).toHaveLength(1);
-		const [file] = result.fileViews;
-		expect(file?.filename).toBe('report.csv');
-		expect(file?.size).toBe(Buffer.byteLength('id,name\n1,ada'));
-		expect(String(file?.data)).toBe('id,name\n1,ada');
-		// the raw entry is still there, unchanged, for anything the view does not model
-		expect(result.files).toHaveLength(1);
-	});
-
-	test('a url-backed file reports no size, since a url length is not a file size', () => {
-		// Unit-level on purpose: seyfert resolves a url-backed AttachmentBuilder by actually fetching it when the
-		// message is sent, so driving this end-to-end would make a real network call.
-		const view = normalizeFile(
-			new AttachmentBuilder().setName('remote.png').setFile('url', 'https://cdn.example.com/a.png'),
-		);
-
-		expect(view.filename).toBe('remote.png');
-		expect(view.size).toBeUndefined();
-		expect(view.data).toBe('https://cdn.example.com/a.png');
 	});
 });

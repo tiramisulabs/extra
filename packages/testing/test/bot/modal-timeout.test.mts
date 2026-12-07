@@ -11,7 +11,7 @@ import {
 	TextInput,
 } from 'seyfert';
 import { ButtonStyle, TextInputStyle } from 'seyfert/lib/types';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { createMockBot } from '../../src';
 import { apiUser } from '../../src/bot/payloads';
 import { mockWorld } from '../../src/bot/world';
@@ -51,7 +51,7 @@ class OpenForm extends ComponentCommand {
 	componentType = 'Button' as const;
 	customId = 'open-timed-form';
 	async run(ctx: ComponentContext<'Button'>) {
-		const submit = await ctx.interaction.modal(form(), { waitFor: 100 });
+		const submit = await ctx.interaction.modal(form(), { waitFor: 25 });
 		if (submit) await submit.write({ content: `Saved ${submit.getInputValue('answer')}` });
 	}
 }
@@ -68,7 +68,7 @@ test('waitFor expiry removes the modal and frees the stateful session for a fres
 		const [first] = bot.pendingInteractions().modals;
 		expect(first?.interactionId).toBeTruthy();
 		await expect(actor.slash({ name: 'timed-panel' })).rejects.toThrow(/already has a pending flow/);
-		await new Promise(resolve => setTimeout(resolve, 160));
+		await new Promise(resolve => setTimeout(resolve, 50));
 		expect(bot.pendingInteractions().modals).toEqual([]);
 		await expect(actor.submitModal('timed-form', { answer: 'late' })).rejects.toThrow(/not available/);
 		await actor.clickButton('open-timed-form', { source });
@@ -84,17 +84,27 @@ test('waitFor expiry removes the modal and frees the stateful session for a fres
 });
 
 test('an expired modal does not remove the replacement registered for the same user', async () => {
+	// Fake setTimeout so the first modal's waitFor can only fire after the replacement is registered.
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	const outcomes: string[] = [];
 	let opens = 0;
 	class ReplaceForm extends ComponentCommand {
 		componentType = 'Button' as const;
 		customId = 'open-timed-form';
 		async run(ctx: ComponentContext<'Button'>) {
-			opens++;
-			void ctx.interaction.modal(form(), { waitFor: opens === 1 ? 100 : 1000 });
+			const open = ++opens;
+			void ctx.interaction
+				.modal(form(), { waitFor: open === 1 ? 100 : 1000 })
+				.then(submit => void outcomes.push(`${open}:${submit ? 'submitted' : 'expired'}`));
 		}
 	}
 	const { world, guild, member, channel } = fixture('replace');
-	const bot = await createMockBot({ commands: [Panel], components: [ReplaceForm], world });
+	const bot = await createMockBot({
+		commands: [Panel],
+		components: [ReplaceForm],
+		world,
+		timers: { advance: ms => void vi.advanceTimersByTime(ms) },
+	});
 	try {
 		const actor = bot.actor({ user: member.user, guildId: guild.id, channel });
 		await actor.slash({ name: 'timed-panel' });
@@ -106,11 +116,15 @@ test('an expired modal does not remove the replacement registered for the same u
 		const secondId = bot.pendingInteractions().modals[0]?.interactionId;
 		expect(secondId).toBeTruthy();
 		expect(secondId).not.toBe(firstId);
-		await new Promise(resolve => setTimeout(resolve, 160));
+		expect(outcomes).toEqual([]);
+		await bot.advanceTime(150);
+		expect(outcomes).toEqual(['1:expired']);
 		expect(bot.pendingInteractions().modals).toMatchObject([{ interactionId: secondId }]);
 		await actor.submitModal('timed-form', { answer: 'new' });
 		expect(bot.pendingInteractions().modals).toEqual([]);
+		expect(outcomes).toEqual(['1:expired', '2:submitted']);
 	} finally {
 		await bot.close();
+		vi.useRealTimers();
 	}
 });

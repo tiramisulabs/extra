@@ -3,8 +3,6 @@ import { hpkeOpenBase, hpkeSealBase } from '../src/crypto/hpke';
 import { VoiceCryptoProvider } from '../src/crypto/provider';
 
 function fromHex(value: string): Uint8Array {
-	if (value.length % 2 !== 0 || !/^[\da-f]*$/i.test(value))
-		throw new TypeError('Expected an even-length hexadecimal string.');
 	return Uint8Array.from(value.match(/.{2}/g) ?? [], byte => Number.parseInt(byte, 16));
 }
 
@@ -12,63 +10,48 @@ function toHex(value: Uint8Array): string {
 	return Array.from(value, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-describe('VoiceCryptoProvider', () => {
-	test('matches RFC 5869 HKDF-SHA256 test case 1', () => {
+describe('VoiceCryptoProvider & HPKE', () => {
+	test('HKDF-SHA256, P-256 sign/verify/ECDH, AES-GCM (128/256), and XChaCha20-Poly1305', () => {
 		const provider = new VoiceCryptoProvider();
-		const pseudorandomKey = provider.hkdfExtract(new Uint8Array(22).fill(0x0b), fromHex('000102030405060708090a0b0c'));
-
-		expect(toHex(pseudorandomKey)).toBe('077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5');
-		expect(toHex(provider.hkdfExpand(pseudorandomKey, fromHex('f0f1f2f3f4f5f6f7f8f9'), 42))).toBe(
+		const prk = provider.hkdfExtract(new Uint8Array(22).fill(0x0b), fromHex('000102030405060708090a0b0c'));
+		expect(toHex(prk)).toBe('077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5');
+		expect(toHex(provider.hkdfExpand(prk, fromHex('f0f1f2f3f4f5f6f7f8f9'), 42))).toBe(
 			'3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865',
 		);
-	});
 
-	test('signs, verifies, validates, and derives symmetric P-256 secrets', () => {
-		const provider = new VoiceCryptoProvider();
 		const alice = provider.generateP256KeyPair();
 		const bob = provider.generateP256KeyPair();
-		const message = new TextEncoder().encode('discord voice');
-		const signature = provider.signP256(message, alice.secretKey);
-
-		expect(provider.verifyP256(signature, message, alice.publicKey)).toBe(true);
-		expect(provider.verifyP256(signature, new TextEncoder().encode('different'), alice.publicKey)).toBe(false);
+		const msg = new TextEncoder().encode('discord voice');
+		const sig = provider.signP256(msg, alice.secretKey);
+		expect(provider.verifyP256(sig, msg, alice.publicKey)).toBe(true);
+		expect(provider.verifyP256(sig, new TextEncoder().encode('different'), alice.publicKey)).toBe(false);
 		expect(provider.p256SharedSecret(alice.secretKey, bob.publicKey)).toEqual(
 			provider.p256SharedSecret(bob.secretKey, alice.publicKey),
 		);
 		expect(() => provider.validateP256PublicKey(new Uint8Array(65))).toThrow(TypeError);
+
+		const aad = new TextEncoder().encode('header');
+		const pt = new TextEncoder().encode('voice frame');
+		for (const keyLength of [16, 32]) {
+			const key = provider.randomBytes(keyLength);
+			const nonce = provider.randomBytes(12);
+			const ct = provider.aesGcmSeal(key, nonce, aad, pt);
+			expect(provider.aesGcmOpen(key, nonce, aad, ct)).toEqual(pt);
+			const bad = ct.slice();
+			bad[bad.length - 1] ^= 1;
+			expect(() => provider.aesGcmOpen(key, nonce, aad, bad)).toThrow();
+		}
+
+		const xKey = provider.randomBytes(32);
+		const xNonce = provider.randomBytes(24);
+		const xCt = provider.xchacha20Poly1305Seal(xKey, xNonce, aad, pt);
+		expect(provider.xchacha20Poly1305Open(xKey, xNonce, aad, xCt)).toEqual(pt);
+		const xBad = xCt.slice();
+		xBad[xBad.length - 1] ^= 1;
+		expect(() => provider.xchacha20Poly1305Open(xKey, xNonce, aad, xBad)).toThrow();
 	});
 
-	test.each([16, 32])('round-trips AES-%i-GCM and rejects modified authentication tags', keyLength => {
-		const provider = new VoiceCryptoProvider();
-		const key = provider.randomBytes(keyLength);
-		const nonce = provider.randomBytes(12);
-		const additionalData = new TextEncoder().encode('header');
-		const plaintext = new TextEncoder().encode('voice frame');
-		const ciphertext = provider.aesGcmSeal(key, nonce, additionalData, plaintext);
-
-		expect(provider.aesGcmOpen(key, nonce, additionalData, ciphertext)).toEqual(plaintext);
-		const modified = ciphertext.slice();
-		modified[modified.length - 1] ^= 1;
-		expect(() => provider.aesGcmOpen(key, nonce, additionalData, modified)).toThrow();
-	});
-
-	test('round-trips XChaCha20-Poly1305 and rejects modified authentication tags', () => {
-		const provider = new VoiceCryptoProvider();
-		const key = provider.randomBytes(32);
-		const nonce = provider.randomBytes(24);
-		const additionalData = new TextEncoder().encode('header');
-		const plaintext = new TextEncoder().encode('voice frame');
-		const ciphertext = provider.xchacha20Poly1305Seal(key, nonce, additionalData, plaintext);
-
-		expect(provider.xchacha20Poly1305Open(key, nonce, additionalData, ciphertext)).toEqual(plaintext);
-		const modified = ciphertext.slice();
-		modified[modified.length - 1] ^= 1;
-		expect(() => provider.xchacha20Poly1305Open(key, nonce, additionalData, modified)).toThrow();
-	});
-});
-
-describe('HPKE Base mode', () => {
-	test('matches the RFC 9180 P-256/HKDF-SHA256/AES-128-GCM vector', () => {
+	test('HPKE Base mode matches RFC 9180 P-256/HKDF-SHA256/AES-128-GCM vector', () => {
 		const provider = new VoiceCryptoProvider();
 		const recipientSecretKey = fromHex('f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2');
 		const recipientPublicKey = fromHex(

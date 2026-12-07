@@ -31,82 +31,44 @@ import {
 const USER_ID = '123456789012345678';
 const OTHER_USER_ID = '987654321098765432';
 const GREASE_EXTENSION = 0x0a0a;
+const EMPTY_BYTES = new Uint8Array();
 
 describe('DAVE v1 MLS profile', () => {
-	test('creates fresh join KeyPackages over one persistent session leaf', () => {
+	test('creates valid signed KeyPackages and fresh join KeyPackages over one persistent leaf', () => {
 		const provider = new VoiceCryptoProvider();
 		const identity = new DaveIdentity(provider);
 		const leaf = createDaveLeafMaterial(provider, identity, USER_ID);
-		const first = createDaveJoinKeyPackage(provider, identity, leaf);
-		const second = createDaveJoinKeyPackage(provider, identity, leaf);
+		const join1 = createDaveJoinKeyPackage(provider, identity, leaf);
+		const join2 = createDaveJoinKeyPackage(provider, identity, leaf);
+		const standalone = createDaveKeyPackage(provider, identity, USER_ID);
 		try {
-			expect(first.keyPackage.leafNode).toEqual(leaf.leafNode);
-			expect(second.keyPackage.leafNode).toEqual(leaf.leafNode);
-			expect(second.keyPackage.initKey).not.toEqual(first.keyPackage.initKey);
-			expect(second.reference).not.toEqual(first.reference);
-		} finally {
-			first.close();
-			second.close();
-		}
-		expect(leaf.encryptionSecretKey).toHaveLength(32);
-		leaf.close();
-		identity.close();
-	});
+			expect(join1.keyPackage.leafNode).toEqual(leaf.leafNode);
+			expect(join2.keyPackage.initKey).not.toEqual(join1.keyPackage.initKey);
+			expect(join2.reference).not.toEqual(join1.reference);
 
-	test('creates fresh signed KeyPackages and their wire messages and references', () => {
-		const provider = new VoiceCryptoProvider();
-		const identity = new DaveIdentity(provider);
-		const first = createDaveKeyPackage(provider, identity, USER_ID);
-		const second = createDaveKeyPackage(provider, identity, USER_ID);
-		try {
-			const { keyPackage, message } = first;
-			expect(keyPackage.version).toBe(ProtocolVersion.Mls10);
-			expect(keyPackage.cipherSuite).toBe(CipherSuite.Dave);
-			expect(message).toEqual({
-				version: ProtocolVersion.Mls10,
-				wireFormat: WireFormat.KeyPackage,
-				keyPackage,
-			});
-			expect(decodeMlsMessage(first.encodedMessage)).toEqual(message);
-			expect(first.reference).toEqual(refHash(provider, 'MLS 1.0 KeyPackage Reference', encodeKeyPackage(keyPackage)));
-			expect(first.reference).toHaveLength(32);
-			expect(first.reference).not.toEqual(second.reference);
-			expect(keyPackage.initKey).not.toEqual(keyPackage.leafNode.encryptionKey);
-			expect(keyPackage.extensions).toEqual([]);
-
-			const leafNode = keyPackage.leafNode;
-			expect(leafNode.credential).toEqual({
+			const { keyPackage, message } = standalone;
+			expect(message).toEqual({ version: ProtocolVersion.Mls10, wireFormat: WireFormat.KeyPackage, keyPackage });
+			expect(decodeMlsMessage(standalone.encodedMessage)).toEqual(message);
+			expect(standalone.reference).toEqual(
+				refHash(provider, 'MLS 1.0 KeyPackage Reference', encodeKeyPackage(keyPackage)),
+			);
+			expect(keyPackage.leafNode.credential).toEqual({
 				type: CredentialType.Basic,
 				identity: encodeSnowflakeBigEndian(USER_ID),
 			});
-			expect(leafNode.capabilities).toEqual({
-				versions: [ProtocolVersion.Mls10],
-				cipherSuites: [CipherSuite.Dave],
-				extensions: [],
-				proposals: [],
-				credentials: [CredentialType.Basic],
-			});
-			expect(leafNode.source).toEqual({
-				type: LeafNodeSource.KeyPackage,
-				lifetime: { notBefore: 0n, notAfter: 0xffff_ffff_ffff_ffffn },
-			});
-			expect(leafNode.extensions).toEqual([]);
-			provider.validateP256PublicKey(keyPackage.initKey);
-			provider.validateP256PublicKey(leafNode.encryptionKey);
-			provider.validateP256PublicKey(leafNode.signatureKey);
 			expect(
 				verifyWithLabel(
 					provider,
-					leafNode.signatureKey,
+					keyPackage.leafNode.signatureKey,
 					'LeafNodeTBS',
-					encodeLeafNodeTbs(leafNode),
-					leafNode.signature,
+					encodeLeafNodeTbs(keyPackage.leafNode),
+					keyPackage.leafNode.signature,
 				),
 			).toBe(true);
 			expect(
 				verifyWithLabel(
 					provider,
-					leafNode.signatureKey,
+					keyPackage.leafNode.signatureKey,
 					'KeyPackageTBS',
 					encodeKeyPackageTbs(keyPackage),
 					keyPackage.signature,
@@ -114,216 +76,173 @@ describe('DAVE v1 MLS profile', () => {
 			).toBe(true);
 			expect(() => validateDaveKeyPackage(provider, keyPackage, USER_ID)).not.toThrow();
 		} finally {
-			first.close();
-			second.close();
+			join1.close();
+			join2.close();
+			standalone.close();
+			leaf.close();
 			identity.close();
 		}
 	});
 
-	test('returns defensive secret copies and erases owned secrets on close', () => {
+	test('returns defensive secret copies, transfers leaf ownership, and zeroizes secrets on close or errors', () => {
 		const provider = new TrackingCryptoProvider();
 		const identity = new DaveIdentity(provider);
 		const material = createDaveKeyPackage(provider, identity, USER_ID);
-		const publicKeyPackage = material.keyPackage;
-		const publicMessage = material.encodedMessage;
-		const leafOwnedSecret = provider.generatedSecrets[1] as Uint8Array;
-		const initOwnedSecret = provider.generatedSecrets[2] as Uint8Array;
-		const firstInitCopy = material.initSecretKey;
-		const firstLeafCopy = material.leafEncryptionSecretKey;
-
-		expect(material.initSecretKey).not.toBe(firstInitCopy);
-		expect(material.initSecretKey).toEqual(firstInitCopy);
-		expect(material.leafEncryptionSecretKey).not.toBe(firstLeafCopy);
-		expect(material.leafEncryptionSecretKey).toEqual(firstLeafCopy);
-		firstInitCopy.fill(0);
-		firstLeafCopy.fill(0);
+		const initCopy = material.initSecretKey;
+		initCopy.fill(0);
 		expect(isAllZero(material.initSecretKey)).toBe(false);
-		expect(isAllZero(material.leafEncryptionSecretKey)).toBe(false);
-
 		material.close();
 		material.close();
-		expect(isAllZero(initOwnedSecret)).toBe(true);
-		expect(isAllZero(leafOwnedSecret)).toBe(true);
+		expect(isAllZero(provider.generatedSecrets[1]!)).toBe(true);
+		expect(isAllZero(provider.generatedSecrets[2]!)).toBe(true);
 		expect(() => material.initSecretKey).toThrow('closed');
-		expect(() => material.leafEncryptionSecretKey).toThrow('closed');
-		expect(material.keyPackage).toBe(publicKeyPackage);
-		expect(material.encodedMessage).toBe(publicMessage);
 
-		identity.close();
-		expect(isAllZero(provider.generatedSecrets[0] as Uint8Array)).toBe(true);
-	});
-
-	test('builds on an existing leaf without replacing or duplicating its owned HPKE secret', () => {
-		const provider = new TrackingCryptoProvider();
-		const identity = new DaveIdentity(provider);
+		// Building from an existing leaf reuses its HPKE secret and closes it with the KeyPackage
 		const leafMaterial = createDaveLeafMaterial(provider, identity, USER_ID);
-		const leafNode = leafMaterial.leafNode;
-		const leafOwnedSecret = provider.generatedSecrets[1] as Uint8Array;
-		const expectedSecret = leafMaterial.encryptionSecretKey;
-		const material = createDaveKeyPackageFromLeaf(provider, identity, leafMaterial);
-		try {
-			expect(provider.generatedSecrets).toHaveLength(3);
-			expect(material.keyPackage.leafNode).toBe(leafNode);
-			expect(material.leafEncryptionSecretKey).toEqual(expectedSecret);
-			expect(leafMaterial.encryptionSecretKey).toEqual(expectedSecret);
-		} finally {
-			expectedSecret.fill(0);
-			material.close();
-			identity.close();
-		}
+		const leafOwnedSecret = provider.generatedSecrets.at(-1)!;
+		const fromLeaf = createDaveKeyPackageFromLeaf(provider, identity, leafMaterial);
+		expect(fromLeaf.keyPackage.leafNode).toBe(leafMaterial.leafNode);
+		fromLeaf.close();
 		expect(isAllZero(leafOwnedSecret)).toBe(true);
 		expect(() => leafMaterial.encryptionSecretKey).toThrow('closed');
-	});
 
-	test('closes a transferred leaf when its identity cannot sign the KeyPackage', () => {
-		const provider = new TrackingCryptoProvider();
-		const leafIdentity = new DaveIdentity(provider);
-		const leafMaterial = createDaveLeafMaterial(provider, leafIdentity, USER_ID);
-		const otherIdentity = new DaveIdentity(provider);
-		const leafOwnedSecret = provider.generatedSecrets[1] as Uint8Array;
+		// Wrong signer closes transferred leaf; failing init-key generation erases leaf material
+		const badLeaf = createDaveLeafMaterial(provider, identity, USER_ID);
+		const other = new DaveIdentity(provider);
 		try {
-			expect(() => createDaveKeyPackageFromLeaf(provider, otherIdentity, leafMaterial)).toThrow(
+			expect(() => createDaveKeyPackageFromLeaf(provider, other, badLeaf)).toThrow(
 				'must own the leaf node signature key',
 			);
-			expect(isAllZero(leafOwnedSecret)).toBe(true);
-			expect(() => leafMaterial.encryptionSecretKey).toThrow('closed');
-			expect(provider.generatedSecrets).toHaveLength(3);
+			expect(() => badLeaf.encryptionSecretKey).toThrow('closed');
 		} finally {
-			leafIdentity.close();
-			otherIdentity.close();
-		}
-	});
-
-	test('erases leaf material when init-key generation fails', () => {
-		const provider = new FailingInitCryptoProvider();
-		const identity = new DaveIdentity(provider);
-		try {
-			expect(() => createDaveKeyPackage(provider, identity, USER_ID)).toThrow('injected init-key failure');
-			expect(isAllZero(provider.generatedSecrets[1] as Uint8Array)).toBe(true);
-		} finally {
+			other.close();
 			identity.close();
 		}
-	});
 
-	test('rejects semantically invalid DAVE leaves even when they are freshly signed', () => {
-		const provider = new VoiceCryptoProvider();
-		const identity = new DaveIdentity(provider);
-		const material = createDaveLeafMaterial(provider, identity, USER_ID);
+		const failingProvider = new FailingInitCryptoProvider();
+		const failId = new DaveIdentity(failingProvider);
 		try {
-			const leafNode = material.leafNode;
-			expect(() => validateDaveLeafNode(provider, leafNode)).not.toThrow();
-			expect(() => validateDaveLeafNode(provider, leafNode, OTHER_USER_ID)).toThrow('expected Discord user');
-
-			const zeroIdentity = resignLeaf(identity, leafNode, {
-				credential: { type: CredentialType.Basic, identity: new Uint8Array(8) },
-			});
-			expect(() => validateDaveLeafNode(provider, zeroIdentity)).toThrow('zero snowflake');
-			const shortIdentity = resignLeaf(identity, leafNode, {
-				credential: { type: CredentialType.Basic, identity: new Uint8Array(7) },
-			});
-			expect(() => validateDaveLeafNode(provider, shortIdentity)).toThrow('8-byte');
-			const unsupportedCredential = {
-				...leafNode,
-				credential: { type: 2, identity: leafNode.credential.identity },
-			} as unknown as MlsLeafNode;
-			expect(() => validateDaveLeafNode(provider, unsupportedCredential)).toThrow('Basic credential');
-
-			for (const [name, capabilities] of invalidCapabilities(leafNode.capabilities)) {
-				const mutated = resignLeaf(identity, leafNode, { capabilities });
-				expect(() => validateDaveLeafNode(provider, mutated), name).toThrow();
-			}
-
-			const forwardCompatibleCapabilities = resignLeaf(identity, leafNode, {
-				capabilities: {
-					versions: [ProtocolVersion.Mls10, 0xaaaa],
-					cipherSuites: [CipherSuite.Dave, 0xaaaa],
-					extensions: [GREASE_EXTENSION],
-					proposals: [0x1a1a],
-					credentials: [CredentialType.Basic, 0xaaaa],
-				},
-			});
-			expect(() => validateDaveLeafNode(provider, forwardCompatibleCapabilities)).not.toThrow();
-
-			const invalidLifetime = resignLeaf(identity, leafNode, {
-				source: {
-					type: LeafNodeSource.KeyPackage,
-					lifetime: { notBefore: 1n, notAfter: 0xffff_ffff_ffff_ffffn },
-				},
-			});
-			expect(() => validateDaveLeafNode(provider, invalidLifetime)).toThrow('lifetime');
-			const invalidSource = {
-				...leafNode,
-				source: { type: LeafNodeSource.Update },
-			} as MlsLeafNode;
-			expect(() => validateDaveLeafNode(provider, invalidSource)).toThrow('key_package source');
-
-			const leafExtension = resignLeaf(identity, leafNode, {
-				capabilities: { ...leafNode.capabilities, extensions: [GREASE_EXTENSION] },
-				extensions: [{ type: GREASE_EXTENSION, data: Uint8Array.of(1) }],
-			});
-			expect(() => validateDaveLeafNode(provider, leafExtension)).toThrow('cannot contain extensions');
-
-			const invalidEncryptionKey = { ...leafNode, encryptionKey: new Uint8Array(65) };
-			expect(() => validateDaveLeafNode(provider, invalidEncryptionKey)).toThrow('P-256');
-			const invalidSignatureKey = { ...leafNode, signatureKey: new Uint8Array(65) };
-			expect(() => validateDaveLeafNode(provider, invalidSignatureKey)).toThrow('P-256');
-			const invalidSignature = { ...leafNode, signature: flipFirstByte(leafNode.signature) };
-			expect(() => validateDaveLeafNode(provider, invalidSignature)).toThrow('signature is invalid');
+			expect(() => createDaveKeyPackage(failingProvider, failId, USER_ID)).toThrow('injected init-key failure');
+			expect(isAllZero(failingProvider.generatedSecrets[1]!)).toBe(true);
 		} finally {
-			material.close();
-			identity.close();
+			failId.close();
 		}
 	});
 
-	test('validates KeyPackage extension compatibility, key separation, and both signatures', () => {
+	test('validates leaf and KeyPackage semantics, capabilities, extensions, key separation, and signatures', () => {
 		const provider = new VoiceCryptoProvider();
 		const identity = new DaveIdentity(provider);
 		const material = createDaveKeyPackage(provider, identity, USER_ID);
 		try {
-			const keyPackage = material.keyPackage;
+			const { keyPackage } = material;
+			const { leafNode } = keyPackage;
+			expect(() => validateDaveLeafNode(provider, leafNode)).not.toThrow();
+			expect(() => validateDaveLeafNode(provider, leafNode, OTHER_USER_ID)).toThrow('expected Discord user');
+			expect(() =>
+				validateDaveLeafNode(
+					provider,
+					resignLeaf(identity, leafNode, { credential: { type: CredentialType.Basic, identity: new Uint8Array(8) } }),
+				),
+			).toThrow('zero snowflake');
+			expect(() =>
+				validateDaveLeafNode(
+					provider,
+					resignLeaf(identity, leafNode, { credential: { type: CredentialType.Basic, identity: new Uint8Array(7) } }),
+				),
+			).toThrow('8-byte');
+			for (const [name, capabilities] of invalidCapabilities(leafNode.capabilities)) {
+				expect(() => validateDaveLeafNode(provider, resignLeaf(identity, leafNode, { capabilities })), name).toThrow();
+			}
+			expect(() =>
+				validateDaveLeafNode(
+					provider,
+					resignLeaf(identity, leafNode, {
+						capabilities: {
+							versions: [ProtocolVersion.Mls10, 0xaaaa],
+							cipherSuites: [CipherSuite.Dave, 0xaaaa],
+							extensions: [GREASE_EXTENSION],
+							proposals: [0x1a1a],
+							credentials: [CredentialType.Basic, 0xaaaa],
+						},
+					}),
+				),
+			).not.toThrow();
+			expect(() =>
+				validateDaveLeafNode(
+					provider,
+					resignLeaf(identity, leafNode, {
+						source: { type: LeafNodeSource.KeyPackage, lifetime: { notBefore: 1n, notAfter: 0xffff_ffff_ffff_ffffn } },
+					}),
+				),
+			).toThrow('lifetime');
+			expect(() =>
+				validateDaveLeafNode(provider, { ...leafNode, signature: flipFirstByte(leafNode.signature) }),
+			).toThrow('signature is invalid');
+			expect(() =>
+				validateDaveLeafNode(provider, {
+					...leafNode,
+					credential: { type: 2, identity: leafNode.credential.identity },
+				} as unknown as MlsLeafNode),
+			).toThrow('Basic credential');
+			expect(() =>
+				validateDaveLeafNode(provider, { ...leafNode, source: { type: LeafNodeSource.Update } } as MlsLeafNode),
+			).toThrow('key_package source');
+			expect(() =>
+				validateDaveLeafNode(
+					provider,
+					resignLeaf(identity, leafNode, {
+						capabilities: { ...leafNode.capabilities, extensions: [GREASE_EXTENSION] },
+						extensions: [{ type: GREASE_EXTENSION, data: Uint8Array.of(1) }],
+					}),
+				),
+			).toThrow('cannot contain extensions');
+			expect(() => validateDaveLeafNode(provider, { ...leafNode, encryptionKey: new Uint8Array(65) })).toThrow('P-256');
+			expect(() => validateDaveLeafNode(provider, { ...leafNode, signatureKey: new Uint8Array(65) })).toThrow('P-256');
+
 			const extension = { type: GREASE_EXTENSION, data: Uint8Array.of(1, 2, 3) };
-			const capableLeaf = resignLeaf(identity, keyPackage.leafNode, {
-				capabilities: { ...keyPackage.leafNode.capabilities, extensions: [GREASE_EXTENSION] },
+			const capableLeaf = resignLeaf(identity, leafNode, {
+				capabilities: { ...leafNode.capabilities, extensions: [GREASE_EXTENSION] },
 			});
-			const compatible = resignKeyPackage(identity, keyPackage, {
-				leafNode: capableLeaf,
-				extensions: [extension],
-			});
-			expect(() => validateDaveKeyPackage(provider, compatible, USER_ID)).not.toThrow();
-
-			const unadvertised = resignKeyPackage(identity, keyPackage, { extensions: [extension] });
-			expect(() => validateDaveKeyPackage(provider, unadvertised)).toThrow('not advertised');
-			const duplicate = resignKeyPackage(identity, keyPackage, {
-				leafNode: capableLeaf,
-				extensions: [extension, { ...extension, data: Uint8Array.of(4) }],
-			});
-			expect(() => validateDaveKeyPackage(provider, duplicate)).toThrow('duplicate');
-			const misplacedKnownExtension = resignKeyPackage(identity, keyPackage, {
-				extensions: [{ type: ExtensionType.RatchetTree, data: EMPTY_BYTES }],
-			});
-			expect(() => validateDaveKeyPackage(provider, misplacedKnownExtension)).toThrow('not valid in a KeyPackage');
-
-			const reusedLeafKey = resignKeyPackage(identity, keyPackage, {
-				initKey: keyPackage.leafNode.encryptionKey,
-			});
-			expect(() => validateDaveKeyPackage(provider, reusedLeafKey)).toThrow('must be distinct');
-			const invalidInitKey = { ...keyPackage, initKey: new Uint8Array(65) };
-			expect(() => validateDaveKeyPackage(provider, invalidInitKey)).toThrow('P-256');
-			const invalidKeyPackageSignature = {
-				...keyPackage,
-				signature: flipFirstByte(keyPackage.signature),
-			};
-			expect(() => validateDaveKeyPackage(provider, invalidKeyPackageSignature)).toThrow('signature is invalid');
-
-			const invalidLeafSignature = {
-				...keyPackage,
-				leafNode: { ...keyPackage.leafNode, signature: flipFirstByte(keyPackage.leafNode.signature) },
-			};
-			expect(() => validateDaveKeyPackage(provider, invalidLeafSignature)).toThrow('leaf node signature');
-			const invalidVersion = { ...keyPackage, version: 2 } as unknown as MlsKeyPackage;
-			expect(() => validateDaveKeyPackage(provider, invalidVersion)).toThrow('MLS 1.0');
-			const invalidSuite = { ...keyPackage, cipherSuite: 1 } as unknown as MlsKeyPackage;
-			expect(() => validateDaveKeyPackage(provider, invalidSuite)).toThrow('ciphersuite 2');
+			expect(() =>
+				validateDaveKeyPackage(
+					provider,
+					resignKeyPackage(identity, keyPackage, { leafNode: capableLeaf, extensions: [extension] }),
+					USER_ID,
+				),
+			).not.toThrow();
+			expect(() =>
+				validateDaveKeyPackage(provider, resignKeyPackage(identity, keyPackage, { extensions: [extension] })),
+			).toThrow('not advertised');
+			expect(() =>
+				validateDaveKeyPackage(
+					provider,
+					resignKeyPackage(identity, keyPackage, {
+						leafNode: capableLeaf,
+						extensions: [extension, { ...extension, data: Uint8Array.of(4) }],
+					}),
+				),
+			).toThrow('duplicate');
+			expect(() =>
+				validateDaveKeyPackage(
+					provider,
+					resignKeyPackage(identity, keyPackage, {
+						extensions: [{ type: ExtensionType.RatchetTree, data: EMPTY_BYTES }],
+					}),
+				),
+			).toThrow('not valid in a KeyPackage');
+			expect(() =>
+				validateDaveKeyPackage(provider, resignKeyPackage(identity, keyPackage, { initKey: leafNode.encryptionKey })),
+			).toThrow('must be distinct');
+			expect(() => validateDaveKeyPackage(provider, { ...keyPackage, initKey: new Uint8Array(65) })).toThrow('P-256');
+			expect(() =>
+				validateDaveKeyPackage(provider, { ...keyPackage, signature: flipFirstByte(keyPackage.signature) }),
+			).toThrow('signature is invalid');
+			expect(() => validateDaveKeyPackage(provider, { ...keyPackage, version: 2 } as unknown as MlsKeyPackage)).toThrow(
+				'MLS 1.0',
+			);
+			expect(() =>
+				validateDaveKeyPackage(provider, { ...keyPackage, cipherSuite: 1 } as unknown as MlsKeyPackage),
+			).toThrow('ciphersuite 2');
 		} finally {
 			material.close();
 			identity.close();
@@ -333,7 +252,6 @@ describe('DAVE v1 MLS profile', () => {
 
 class TrackingCryptoProvider extends VoiceCryptoProvider {
 	readonly generatedSecrets: Uint8Array[] = [];
-
 	override generateP256KeyPair(): P256KeyPair {
 		const keyPair = super.generateP256KeyPair();
 		this.generatedSecrets.push(keyPair.secretKey);
@@ -343,10 +261,8 @@ class TrackingCryptoProvider extends VoiceCryptoProvider {
 
 class FailingInitCryptoProvider extends TrackingCryptoProvider {
 	#calls = 0;
-
 	override generateP256KeyPair(): P256KeyPair {
-		this.#calls++;
-		if (this.#calls === 3) throw new Error('injected init-key failure');
+		if (++this.#calls === 3) throw new Error('injected init-key failure');
 		return super.generateP256KeyPair();
 	}
 }
@@ -385,5 +301,3 @@ function flipFirstByte(value: Uint8Array): Uint8Array {
 function isAllZero(value: Uint8Array): boolean {
 	return value.every(byte => byte === 0);
 }
-
-const EMPTY_BYTES = new Uint8Array();

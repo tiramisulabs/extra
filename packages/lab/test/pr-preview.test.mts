@@ -72,17 +72,20 @@ test('a PR recipe configures the bot, survives source edits and exports with its
 	expect(result.status, result.stderr).toBe(0);
 });
 
-test.each([
-	['wrong commit', fence(preset), 'b'.repeat(40), 'does not match'],
-	['ambiguous recipe', `${fence(preset)}\n${fence(preset)}`, revision, 'at most one'],
-	['invalid JSON', '\`\`\`json slipher-lab\n{\n\`\`\`', revision, 'JSON'],
-	['unclosed fence', '\`\`\`json slipher-lab\n{}', revision, 'Unclosed'],
-	['unknown field', fence({ ...preset, parameter: {} }), revision, 'Unknown PR preset field'],
-	['wrong parameter', fence({ ...preset, params: { label: false } }), revision, 'preset parameter'],
-])('rejects %s before the preview listens', async (_name, body, headRefOid, error) => {
-	await expect(startHost({ projectModule, build: { revision }, pullRequest: { body, headRefOid } })).rejects.toThrow(
-		error,
-	);
+test('rejects invalid PR recipes before the preview listens', async () => {
+	const cases = [
+		['wrong commit', fence(preset), 'b'.repeat(40), 'does not match'],
+		['ambiguous recipe', `${fence(preset)}\n${fence(preset)}`, revision, 'at most one'],
+		['invalid JSON', '\`\`\`json slipher-lab\n{\n\`\`\`', revision, 'JSON'],
+		['unclosed fence', '\`\`\`json slipher-lab\n{}', revision, 'Unclosed'],
+		['unknown field', fence({ ...preset, parameter: {} }), revision, 'Unknown PR preset field'],
+		['wrong parameter', fence({ ...preset, params: { label: false } }), revision, 'preset parameter'],
+	] as const;
+	for (const [_name, body, headRefOid, error] of cases) {
+		await expect(startHost({ projectModule, build: { revision }, pullRequest: { body, headRefOid } })).rejects.toThrow(
+			error,
+		);
+	}
 });
 
 test('CLI starts the captured PR with a browser challenge and lossless deployment credentials', async () => {

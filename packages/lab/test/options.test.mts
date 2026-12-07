@@ -14,14 +14,16 @@ describe('locator and option checks', () => {
 		expect(hasCustomId([section], 'missing')).toBe(false);
 	});
 
-	test.each(['startTimeoutMs', 'disposeTimeoutMs', 'rpcTimeoutMs'] as const)('%s must be a positive integer', name => {
-		for (const value of [0, -1, 1.5, Number.NaN])
-			expect(() =>
-				createChildSession({
-					projectModule: '/unused.js',
-					preset: { scenario: { id: 'x', version: 1 } },
-					[name]: value,
-				}),
-			).toThrow(`${name} must be a positive integer`);
+	test('timeout options must be positive integers', () => {
+		for (const name of ['startTimeoutMs', 'disposeTimeoutMs', 'rpcTimeoutMs'] as const) {
+			for (const value of [0, -1, 1.5, Number.NaN])
+				expect(() =>
+					createChildSession({
+						projectModule: '/unused.js',
+						preset: { scenario: { id: 'x', version: 1 } },
+						[name]: value,
+					}),
+				).toThrow(`${name} must be a positive integer`);
+		}
 	});
 });

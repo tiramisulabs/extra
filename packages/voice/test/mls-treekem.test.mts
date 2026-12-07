@@ -57,47 +57,67 @@ const officialVectors = JSON.parse(
 
 const provider = new VoiceCryptoProvider();
 
+// The full vector set has 328 (UpdatePath, recipient) pairs. Each one decrypts at the first resolution
+// entry it holds a key for, so pairs only differ in which branch of decryptPathSecret they reach. This
+// subset keeps one pair per (path position: first/middle/top, key kind: leaf/parent, resolution index:
+// 0/>0, sender: leftmost/other) class and per exact (position/path length, key kind, resolution index),
+// plus one pair from every tree topology. Rows are [vector, update path, recipient leaf].
+const OFFICIAL_RECIPIENT_CASES: readonly (readonly [number, number, number])[] = [
+	[0, 0, 1], // first of 1, leaf key, resolution[0], leftmost sender
+	[1, 0, 2], // top of 2, leaf key, resolution[0], leftmost sender
+	[1, 1, 0], // first of 2, leaf key, resolution[0], other sender
+	[1, 2, 0], // first of 1, parent key, resolution[0], other sender
+	[2, 0, 2], // top of 2, parent key, resolution[0], leftmost sender
+	[3, 0, 1], // first of 3, leaf key, resolution[0], leftmost sender
+	[3, 0, 2], // middle of 3, parent key, resolution[0], leftmost sender
+	[3, 1, 2], // middle of 3, parent key, resolution[0], other sender
+	[3, 1, 4], // top of 3, leaf key, resolution[0], other sender
+	[4, 1, 4], // top of 3, parent key, resolution[0], other sender
+	[5, 4, 6], // middle of 3, leaf key, resolution[0], other sender
+	[5, 6, 4], // first of 2, parent key, resolution[0], other sender
+	[6, 0, 1], // first of 3, leaf key, resolution[0], leftmost sender (topology 6)
+	[7, 0, 2], // middle of 3, leaf key, resolution[0], leftmost sender
+	[8, 0, 4], // first of 1, parent key, resolution[0], leftmost sender
+	[9, 0, 7], // top of 3, leaf key, resolution[1], leftmost sender
+	[9, 1, 7], // top of 3, leaf key, resolution[1], other sender
+	[9, 4, 7], // middle of 3, leaf key, resolution[1], other sender
+	[10, 0, 3], // middle of 3, leaf key, resolution[1], leftmost sender
+	[10, 6, 5], // first of 2, leaf key, resolution[1], other sender
+];
+
 describe('MLS TreeKEM UpdatePath processing', () => {
-	test('processes every official ciphersuite 2 UpdatePath for every active recipient', () => {
-		let updatePathCount = 0;
-		let recipientCount = 0;
-		for (const vector of officialVectors) {
-			expect(vector.cipher_suite).toBe(CipherSuite.Dave);
-			const tree = decodeRatchetTree(hex(vector.ratchet_tree));
-			const groupContext = groupContextInput(vector);
-			for (const officialPath of vector.update_paths) {
-				updatePathCount++;
-				const updatePath = decodeUpdatePath(hex(officialPath.update_path));
-				for (const leafPrivate of vector.leaves_private) {
-					const expectedPathSecret = officialPath.path_secrets[leafPrivate.index];
-					if (expectedPathSecret === null || expectedPathSecret === undefined) continue;
-					recipientCount++;
-					const privateKeys = readPrivateKeys(provider, leafPrivate);
-					try {
-						const result = processUpdatePath(provider, {
-							tree,
-							senderLeafIndex: officialPath.sender,
-							updatePath,
-							groupContext,
-							privateKeys,
-						});
-						expect(toHex(result.groupContext.treeHash)).toBe(officialPath.tree_hash_after);
-						expect(toHex(treeHash(provider, result.tree))).toBe(officialPath.tree_hash_after);
-						expect(toHex(result.secrets.commitSecret)).toBe(officialPath.commit_secret);
-						expect(toHex(firstSecret(result.secrets.pathSecrets))).toBe(expectedPathSecret);
-						assertPrivateKeysMatchTree(provider, result.tree, result.secrets.privateKeys);
-						result.secrets.close();
-						expect(() => result.secrets.commitSecret).toThrow('closed');
-					} finally {
-						eraseSecrets(privateKeys);
-					}
-				}
+	test('processes official ciphersuite 2 UpdatePaths across every topology and decryption position', () => {
+		expect(officialVectors).toHaveLength(11);
+		for (const vector of officialVectors) expect(vector.cipher_suite).toBe(CipherSuite.Dave);
+		expect(new Set(OFFICIAL_RECIPIENT_CASES.map(([vectorIndex]) => vectorIndex)).size).toBe(officialVectors.length);
+		for (const [vectorIndex, updatePathIndex, recipientLeafIndex] of OFFICIAL_RECIPIENT_CASES) {
+			const vector = officialVectors[vectorIndex] as OfficialTreeKemVector;
+			const officialPath = vector.update_paths[updatePathIndex] as OfficialUpdatePath;
+			const leafPrivate = vector.leaves_private.find(leaf => leaf.index === recipientLeafIndex) as OfficialLeafPrivate;
+			const expectedPathSecret = officialPath.path_secrets[recipientLeafIndex];
+			if (typeof expectedPathSecret !== 'string') throw new Error('Expected an active official TreeKEM recipient.');
+			const privateKeys = readPrivateKeys(provider, leafPrivate);
+			try {
+				const result = processUpdatePath(provider, {
+					tree: decodeRatchetTree(hex(vector.ratchet_tree)),
+					senderLeafIndex: officialPath.sender,
+					updatePath: decodeUpdatePath(hex(officialPath.update_path)),
+					groupContext: groupContextInput(vector),
+					privateKeys,
+				});
+				const label = `vector ${vectorIndex}, path ${updatePathIndex}, recipient ${recipientLeafIndex}`;
+				expect(toHex(result.groupContext.treeHash), label).toBe(officialPath.tree_hash_after);
+				expect(toHex(treeHash(provider, result.tree)), label).toBe(officialPath.tree_hash_after);
+				expect(toHex(result.secrets.commitSecret), label).toBe(officialPath.commit_secret);
+				expect(toHex(firstSecret(result.secrets.pathSecrets)), label).toBe(expectedPathSecret);
+				assertPrivateKeysMatchTree(provider, result.tree, result.secrets.privateKeys);
+				result.secrets.close();
+				expect(() => result.secrets.commitSecret).toThrow('closed');
+			} finally {
+				eraseSecrets(privateKeys);
 			}
 		}
-		expect(officialVectors).toHaveLength(11);
-		expect(updatePathCount).toBe(62);
-		expect(recipientCount).toBe(328);
-	}, 30_000);
+	});
 
 	test('rejects malformed nodes, reused keys, signatures and parent hashes before exposing secrets', () => {
 		const vector = officialVectors[0] as OfficialTreeKemVector;
