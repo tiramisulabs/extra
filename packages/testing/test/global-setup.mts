@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const require = createRequire(join(process.cwd(), 'package.json'));
-const tscPath = require.resolve('typescript/bin/tsc');
+// TypeScript 7 does not export `typescript/bin/tsc`; its package `bin` entry is the stable path.
+const typescriptManifest = require.resolve('typescript/package.json');
+const tscPath = join(dirname(typescriptManifest), require(typescriptManifest).bin.tsc);
 
 export function setup() {
 	const generatedFixturesDir = join(process.cwd(), 'test/.generated/fixtures');

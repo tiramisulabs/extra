@@ -5,8 +5,7 @@
 		"lib": [
 			"ESNext"
 		],
-		"moduleResolution": "node",
-		"ignoreDeprecations": "6.0",
+		"moduleResolution": "bundler",
 		"types": [
 			"node"
 		],

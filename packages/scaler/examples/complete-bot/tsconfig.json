@@ -2,10 +2,8 @@
 	"compilerOptions": {
 		"target": "ESNext",
 		"module": "CommonJS",
-		"moduleResolution": "Node",
-		"ignoreDeprecations": "6.0",
+		"moduleResolution": "bundler",
 		"types": ["node"],
-		"baseUrl": ".",
 		"paths": {
 			"@slipher/scaler/agent": ["../../lib/agent-entry.d.ts"],
 			"@slipher/scaler/master": ["../../lib/master-entry.d.ts"]

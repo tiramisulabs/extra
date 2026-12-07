@@ -42,7 +42,7 @@
 		"@slipher/testing": "workspace:*",
 		"@types/node": "^26.0.1",
 		"seyfert": "6.0.0",
-		"typescript": "^6.0.3"
+		"typescript": "7.1.0-beta"
 	},
 	"peerDependencies": {
 		"@opentelemetry/api": "^1.9.0",
