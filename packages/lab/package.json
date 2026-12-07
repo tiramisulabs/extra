@@ -1,9 +1,18 @@
 {
 	"name": "@slipher/lab",
 	"version": "0.0.0",
+	"description": "Simulated Discord workspace that lets agents and developers drive a real Seyfert bot.",
 	"private": false,
 	"license": "MIT",
-	"files": ["lib/**"],
+	"publishConfig": {
+		"access": "public"
+	},
+	"engines": {
+		"node": ">=22.13"
+	},
+	"files": [
+		"lib/**"
+	],
 	"exports": {
 		".": {
 			"types": "./lib/index.d.ts",
@@ -37,7 +46,9 @@
 		},
 		"./package.json": "./package.json"
 	},
-	"bin": { "slipher-lab": "./lib/host/cli.js" },
+	"bin": {
+		"slipher-lab": "./lib/host/cli.js"
+	},
 	"scripts": {
 		"build": "tsc",
 		"lint": "biome lint --write ./src ./test",
@@ -47,12 +58,14 @@
 		"test": "pnpm typecheck && vitest run --passWithNoTests --config ./test/vitest.config.mts ./test/"
 	},
 	"peerDependencies": {
-		"seyfert": ">=5.0.0",
-		"@slipher/testing": "workspace:*",
-		"@slipher/lab-ui": "workspace:*"
+		"seyfert": ">=5.1.0",
+		"@slipher/testing": "workspace:^",
+		"@slipher/lab-ui": "workspace:^"
 	},
 	"peerDependenciesMeta": {
-		"@slipher/lab-ui": { "optional": true }
+		"@slipher/lab-ui": {
+			"optional": true
+		}
 	},
 	"dependenciesMeta": {
 		"@slipher/testing": {

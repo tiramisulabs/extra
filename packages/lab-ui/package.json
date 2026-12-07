@@ -1,7 +1,12 @@
 {
 	"name": "@slipher/lab-ui",
 	"version": "0.0.0",
+	"description": "Prebuilt browser interface for @slipher/lab sessions.",
 	"private": false,
+	"license": "MIT",
+	"publishConfig": {
+		"access": "public"
+	},
 	"type": "module",
 	"files": [
 		"dist/**",

@@ -193,7 +193,7 @@ importers:
   packages/lab:
     dependencies:
       '@slipher/lab-ui':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../lab-ui
     dependenciesMeta:
       '@slipher/testing':
@@ -1286,11 +1286,12 @@ packages:
 
   '@slipher/lab@file:packages/lab':
     resolution: {directory: packages/lab, type: directory}
+    engines: {node: '>=22.13'}
     hasBin: true
     peerDependencies:
-      '@slipher/lab-ui': workspace:*
-      '@slipher/testing': workspace:*
-      seyfert: '>=5.0.0'
+      '@slipher/lab-ui': workspace:^
+      '@slipher/testing': workspace:^
+      seyfert: '>=5.1.0'
     peerDependenciesMeta:
       '@slipher/lab-ui':
         optional: true
