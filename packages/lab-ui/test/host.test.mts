@@ -296,40 +296,6 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 		}
 	});
 
-	test('a close refused after modal timeout undoes the optimistic hide', async () => {
-		const host = await startHost({ projectModule: PROJECT_FIXTURE });
-		try {
-			const client = new HostClient(host.url);
-			await client.connect();
-			await client.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
-			await client.act({ kind: 'user', actor: 'alice', verb: 'slash', command: 'short-flow', channel: 'channel' });
-			const channelId = (await client.connect()).session?.refs.channel ?? '';
-			const panel = (await client.connect()).conversations[`alice:${channelId}`].messages.find(
-				item => item.payload.content === 'Short panel',
-			);
-			assert.ok(panel);
-			await client.act({
-				kind: 'user',
-				actor: 'alice',
-				verb: 'click',
-				customId: 'open-short',
-				source: { channel: 'channel', messageRef: panel.id, customId: 'open-short' },
-			});
-			const stale = (await client.connect()).pending.modals.find(item => item.customId === 'short-answer');
-			assert.ok(stale);
-			// The fixture modal times out after 30 ms; leave a wide margin so a loaded host has expired it before closing.
-			await new Promise(done => setTimeout(done, 150));
-			client.closeModal('alice', 'short-answer');
-			assert.ok((await client.connect()).closedModals?.includes(stale.interactionId));
-			const settled = await waitFor(client, snapshot => Boolean(snapshot.error));
-			assert.equal(settled.closedModals?.includes(stale.interactionId), false);
-			const refreshed = await waitFor(client, snapshot => snapshot.pending.modals.length === 0);
-			assert.equal(refreshed.closedModals?.length ?? 0, 0);
-		} finally {
-			await host.close();
-		}
-	});
-
 	test('hosted browsers get isolated runs and the catalogue needs none', async () => {
 		const { host, origin } = await hostedHostOnFreePort('0123456789abcdef');
 		try {
@@ -359,6 +325,41 @@ describe('HostClient HTTP flows', { concurrency: true }, () => {
 			await host.close();
 		}
 	});
+});
+
+// Kept out of the concurrent block: the fixture modal expires 30 ms after opening, so the test must observe it pending first.
+test('a close refused after modal timeout undoes the optimistic hide', async () => {
+	const host = await startHost({ projectModule: PROJECT_FIXTURE });
+	try {
+		const client = new HostClient(host.url);
+		await client.connect();
+		await client.start({ scenarioId: 'flow', params: { label: 'Panel' }, services: {} });
+		await client.act({ kind: 'user', actor: 'alice', verb: 'slash', command: 'short-flow', channel: 'channel' });
+		const channelId = (await client.connect()).session?.refs.channel ?? '';
+		const panel = (await client.connect()).conversations[`alice:${channelId}`].messages.find(
+			item => item.payload.content === 'Short panel',
+		);
+		assert.ok(panel);
+		await client.act({
+			kind: 'user',
+			actor: 'alice',
+			verb: 'click',
+			customId: 'open-short',
+			source: { channel: 'channel', messageRef: panel.id, customId: 'open-short' },
+		});
+		const stale = (await client.connect()).pending.modals.find(item => item.customId === 'short-answer');
+		assert.ok(stale);
+		// The fixture modal times out after 30 ms; leave a wide margin so a loaded host has expired it before closing.
+		await new Promise(done => setTimeout(done, 150));
+		client.closeModal('alice', 'short-answer');
+		assert.ok((await client.connect()).closedModals?.includes(stale.interactionId));
+		const settled = await waitFor(client, snapshot => Boolean(snapshot.error));
+		assert.equal(settled.closedModals?.includes(stale.interactionId), false);
+		const refreshed = await waitFor(client, snapshot => snapshot.pending.modals.length === 0);
+		assert.equal(refreshed.closedModals?.length ?? 0, 0);
+	} finally {
+		await host.close();
+	}
 });
 
 // Kept out of the concurrent block: the idle-expiry timing must not compete with the other HTTP flows.
