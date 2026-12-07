@@ -29,7 +29,7 @@
 		"@biomejs/biome": "2.5.1",
 		"@slipher/lab-ui": "workspace:*",
 		"@types/node": "^26.0.1",
-		"typescript": "^6.0.3",
+		"typescript": "7.1.0-beta",
 		"vitest": "^4.1.9"
 	}
 }

@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 
 // Resolve the installed tsc and run it via node directly — `pnpm exec` isn't
 // cross-platform (Node can't resolve the `pnpm` shim without a shell on Windows).
-const tsc = createRequire(join(process.cwd(), 'package.json')).resolve('typescript/bin/tsc');
+// TypeScript 7 does not export `typescript/bin/tsc`, so go through its package `bin` entry.
+const require = createRequire(join(process.cwd(), 'package.json'));
+const typescriptManifest = require.resolve('typescript/package.json');
+const tsc = join(dirname(typescriptManifest), require(typescriptManifest).bin.tsc);
 
 describe('emitted declaration surface', () => {
 	test('keeps public MockBot readers and strips internal REST history', { timeout: 30_000 }, () => {
