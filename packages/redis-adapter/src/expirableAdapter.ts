@@ -256,11 +256,6 @@ export class ExpirableRedisAdapter extends RedisAdapter<false> {
 		};
 	}
 
-	protected override async readBeforePatch(key: string) {
-		// Validate Redis directly; the write script owns expiration.
-		return super.get(key);
-	}
-
 	protected override getExpirationPolicy(key: string) {
 		const expire = this.getResourceOptions(key).expire;
 		if (expire === undefined) return { type: 'preserve' } as const;
@@ -468,9 +463,12 @@ export class ExpirableRedisAdapter extends RedisAdapter<false> {
 	}
 
 	override async removeToRelationship(to: string, keys: string | string[]): Promise<void> {
-		for (const id of Array.isArray(keys) ? keys : [keys]) {
-			const logicalKey = await this.removeRelationshipMember(to, id);
-			if (logicalKey === null) continue;
+		const ids = Array.isArray(keys) ? keys : [keys];
+		// Send every removal before awaiting any, so a write called after this method cannot run before one of them.
+		const results = await Promise.allSettled(ids.map(id => this.removeRelationshipMember(to, id)));
+		for (const result of results) {
+			if (result.status !== 'fulfilled' || result.value === null) continue;
+			const logicalKey = result.value;
 			const mutation = this.beginMutation(logicalKey);
 			try {
 				this.pendingReads.delete(mutation.normalizedKey);
@@ -479,6 +477,8 @@ export class ExpirableRedisAdapter extends RedisAdapter<false> {
 				this.finishMutation(mutation.normalizedKey, mutation.token);
 			}
 		}
+		const failure = results.find(result => result.status === 'rejected');
+		if (failure) throw failure.reason;
 	}
 
 	override async removeRelationship(to: string | string[]): Promise<void> {
