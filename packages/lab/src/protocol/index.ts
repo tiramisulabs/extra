@@ -42,8 +42,10 @@ export interface BuildInfo {
 }
 const RUN_END_REASONS = ['expired', 'max-lifetime', 'restarted', 'stopped', 'shutdown'] as const;
 export type RunEndReason = (typeof RUN_END_REASONS)[number];
+const HOST_MODES = ['local', 'hosted', 'shared'] as const;
 export interface HostInfo {
-	mode: 'local' | 'hosted';
+	/** `hosted` gives each browser its own run; `local` and `shared` (hosted, every visitor in one run) keep a run that never ends. */
+	mode: (typeof HOST_MODES)[number];
 	instanceId: string;
 	labVersion: string;
 	protocolVersion: number;
@@ -156,7 +158,7 @@ function optionalPattern(value: unknown, label: string): void {
 }
 
 export function validateHostInfo(value: unknown): asserts value is HostInfo {
-	if (!isRecord(value) || (value.mode !== 'local' && value.mode !== 'hosted')) fail('host info mode');
+	if (!isRecord(value) || !isOneOf(HOST_MODES, value.mode)) fail('host info mode');
 	requireText(value.instanceId, 'host info instanceId');
 	requireText(value.labVersion, 'host info labVersion');
 	if (!Number.isSafeInteger(value.protocolVersion)) fail('host info protocolVersion');
@@ -170,7 +172,7 @@ export function validateHostInfo(value: unknown): asserts value is HostInfo {
 		requireRecord(value.limits, 'host info limits');
 		for (const key of ['maxRuns', 'idleTtlMs', 'maxRunMs'])
 			if (!isPositiveInteger(value.limits[key])) fail(`host info limits.${key}`);
-	} else if (value.limits !== undefined) fail('host info local limits');
+	} else if (value.limits !== undefined) fail('host info limits without per-browser runs');
 	requireRecord(value.run, 'host info run');
 	switch (value.run.state) {
 		case 'none':

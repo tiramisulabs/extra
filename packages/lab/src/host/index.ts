@@ -36,6 +36,8 @@ export type HostAccess =
 export interface HostedOptions {
 	publicOrigin: string;
 	access: HostAccess;
+	/** `shared` puts every visitor in one run that never ends, so it takes no run limits. Default `per-browser`. */
+	runs?: 'per-browser' | 'shared';
 	maxRuns?: number;
 	idleTtlMs?: number;
 	maxRunMs?: number;
@@ -58,16 +60,24 @@ const DEFAULT_MAX_RUN_MS = 2 * 60 * 60_000;
 export interface HostedConfig {
 	publicOrigin: URL;
 	access: HostAccess;
-	limits: HostLimits;
+	/** Absent when every visitor shares one run. */
+	limits?: HostLimits;
 }
 
 function resolveHostedConfig(hosted: HostedOptions, options: HostOptions): HostedConfig {
 	if (options.inheritEnv === true) throw new TypeError('Hosted mode cannot inherit child environment');
-	const limits = {
-		maxRuns: positiveInteger(hosted.maxRuns ?? DEFAULT_MAX_RUNS, 'maxRuns'),
-		idleTtlMs: positiveInteger(hosted.idleTtlMs ?? DEFAULT_IDLE_TTL_MS, 'idleTtlMs'),
-		maxRunMs: positiveInteger(hosted.maxRunMs ?? DEFAULT_MAX_RUN_MS, 'maxRunMs'),
-	};
+	if (hosted.runs !== undefined && hosted.runs !== 'per-browser' && hosted.runs !== 'shared')
+		throw new TypeError("runs must be 'per-browser' or 'shared'");
+	const shared = hosted.runs === 'shared';
+	if (shared && (hosted.maxRuns ?? hosted.idleTtlMs ?? hosted.maxRunMs) !== undefined)
+		throw new TypeError('Shared runs take no run limits');
+	const limits = shared
+		? undefined
+		: {
+				maxRuns: positiveInteger(hosted.maxRuns ?? DEFAULT_MAX_RUNS, 'maxRuns'),
+				idleTtlMs: positiveInteger(hosted.idleTtlMs ?? DEFAULT_IDLE_TTL_MS, 'idleTtlMs'),
+				maxRunMs: positiveInteger(hosted.maxRunMs ?? DEFAULT_MAX_RUN_MS, 'maxRunMs'),
+			};
 	if (!options.build?.revision || !BUILD_REVISION.test(options.build.revision))
 		throw new TypeError('Hosted mode requires a valid build.revision');
 	// Checked at runtime because JavaScript callers can omit access entirely.
@@ -129,7 +139,7 @@ export async function startHost(options: HostOptions): Promise<LabHost> {
 		preset = { ...preset, ...(setup ? { setup: preset.setup ?? setup } : {}) };
 		validatePreset(preset, cachedDescription);
 	}
-	const runs = hosted
+	const runs = hosted?.limits
 		? await HostedRuns.open(instanceId, dataDir, hosted.limits, hosted.publicOrigin.protocol === 'https:')
 		: new LocalRuns(dataDir);
 	// Describe children in flight, awaited by close() so none outlive the host.

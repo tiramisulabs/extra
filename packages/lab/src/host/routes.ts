@@ -131,11 +131,16 @@ async function upload(host: HostContext, exchange: Exchange): Promise<void> {
 	sendJson(exchange.res, 201, file);
 }
 
+function hostMode({ hosted }: HostContext): HostInfo['mode'] {
+	if (!hosted) return 'local';
+	return hosted.limits ? 'hosted' : 'shared';
+}
+
 async function hostInfo(host: HostContext, { req, res }: Exchange): Promise<void> {
 	const { build } = host.options;
 	const limits = host.runs.limits;
 	const info: HostInfo = {
-		mode: host.hosted ? 'hosted' : 'local',
+		mode: hostMode(host),
 		instanceId: host.instanceId,
 		labVersion: LAB_VERSION,
 		protocolVersion: PROTOCOL_VERSION,

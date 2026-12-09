@@ -432,6 +432,39 @@ test('reaper and close surface disposal errors as AggregateError', async () => {
 	await expect(host.close()).rejects.toBeInstanceOf(AggregateError);
 });
 
+test('shared runs put every visitor in one run that never ends', async () => {
+	const host = await startHosted({ ...hostedOptions(flow), hosted: { ...hostedOptions().hosted, runs: 'shared' } });
+	hosts.push(host);
+	const before = await (await api(host, '/api/host')).json();
+	validateHostInfo(before);
+	expect(before).toMatchObject({ mode: 'shared', run: { state: 'active', session: false } });
+	expect(before).not.toHaveProperty('limits');
+	const scenario = { scenario: { id: 'flow', version: 1 } };
+	const { response } = await start(host, scenario);
+	expect(response.status).toBe(201);
+	expect(response.headers.get('set-cookie')).toBeNull();
+	const action = { kind: 'user', actor: 'alice', verb: 'slash', command: 'flow' };
+	expect(await (await rpc(host, '', 'session.act', action)).json()).toMatchObject({ ok: true });
+	const log = (await (await rpc(host, 'slipher_lab_run=other.browser', 'session.log')).json()) as {
+		value: { entries: unknown[] };
+	};
+	expect(log.value.entries).toHaveLength(1);
+	const events = await api(host, '/api/events', { headers: { 'Last-Event-ID': '0' } });
+	const reader = events.body!.getReader();
+	expect(await readUntil(reader, '"type":"dispatch"')).toContain('event: session-started');
+	await reader.cancel();
+	expect(await (await api(host, '/api/host')).json()).toMatchObject({ mode: 'shared', run: { session: true } });
+	await expect(
+		startHosted({ ...hostedOptions(), hosted: { ...hostedOptions().hosted, runs: 'shared', maxRuns: 2 } }),
+	).rejects.toThrow('Shared runs take no run limits');
+	await expect(
+		startHosted({
+			...hostedOptions(),
+			hosted: { ...hostedOptions().hosted, runs: 'everyone' as unknown as 'shared' },
+		}),
+	).rejects.toThrow("runs must be 'per-browser' or 'shared'");
+});
+
 test('startHost validation, loopback HTTP and local host info', async () => {
 	await expect(startHosted({ ...hostedOptions(), inheritEnv: true })).rejects.toThrow('cannot inherit');
 	await expect(
@@ -477,6 +510,8 @@ test('CLI rejects invalid hosted flag combinations', async () => {
 		['--max-runs', '2'],
 		['--public-origin', origin, '--access', 'authorize', '--build-revision', 'abc123'],
 		['--public-origin', origin, '--access', 'trusted-proxy'],
+		['--runs', 'shared'],
+		['--public-origin', origin, '--access', 'trusted-proxy', '--build-revision', 'abc123', '--runs', 'everyone'],
 		['--unknown', 'value'],
 		['--port'],
 	];

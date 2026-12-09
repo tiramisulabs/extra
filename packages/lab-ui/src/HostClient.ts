@@ -276,7 +276,7 @@ export class HostClient implements LabClient, CheckpointClient {
 		const revision = next.build?.revision;
 		if (revision && revision !== previous.build?.revision)
 			return `The preview was updated to ${shortRevision(revision)}.`;
-		return next.mode === 'local' ? 'The lab host restarted.' : RUN_NOTICES.restarted;
+		return next.mode === 'hosted' ? RUN_NOTICES.restarted : 'The lab host restarted.';
 	}
 	/** A replaced host never keeps the old run: stop following it and say why. */
 	private leaveReplacedHost(notice: string): void {
@@ -292,7 +292,7 @@ export class HostClient implements LabClient, CheckpointClient {
 				const replaced = await this.syncHost();
 				if (replaced) {
 					this.leaveReplacedHost(replaced);
-					if (this.host?.mode === 'local') this.openStream();
+					if (this.host?.mode !== 'hosted') this.openStream();
 				} else if (this.host?.run.state === 'ended' && !ended) this.endRun(this.host.run.reason);
 				else if (this.snapshot?.error === STREAM_LOST) this.clearError();
 				return true;
