@@ -604,6 +604,26 @@ test('CLI SIGTERM closes its hosted child', async () => {
 	}
 });
 
+test("the bot's uploaded files become run files the UI can load", async () => {
+	const host = await startHosted(hostedOptions(flow));
+	hosts.push(host);
+	const { cookie } = await start(host, { scenario: { id: 'flow', version: 1 } });
+	const action = { kind: 'user', actor: 'alice', verb: 'slash', command: 'upload' };
+	expect(await (await rpc(host, cookie!, 'session.act', action)).json()).toMatchObject({ ok: true });
+	const view = (await (await rpc(host, cookie!, 'session.view', { actor: 'alice', channelRef: 'channel' })).json()) as {
+		value: { messages: { payload: { content?: string; attachments?: { url: string; content_type?: string }[] } }[] };
+	};
+	const [attachment] =
+		view.value.messages.find(message => message.payload.content === 'report')?.payload.attachments ?? [];
+	expect(attachment).toMatchObject({ content_type: 'image/png' });
+	expect(attachment!.url.startsWith(`${origin}/api/files/`)).toBe(true);
+	const download = await api(host, new URL(attachment!.url).pathname);
+	expect(download.headers.get('content-type')).toBe('image/png');
+	expect(await download.text()).toBe('png bytes');
+	expect((await api(host, '/api/session', { method: 'DELETE', cookie })).status).toBe(200);
+	expect((await api(host, new URL(attachment!.url).pathname)).status).toBe(404);
+});
+
 test('hosted file URLs let bots download without cookies, assets stay scoped and cleanup revokes them', async () => {
 	let authorized = true;
 	const host = await startHosted({

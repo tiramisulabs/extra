@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { asJson, invokeSession } from '../bridge';
+import { type RunFiles, saveRunFile } from '../files';
 import type { JsonValue, Project, Session } from '../index';
 import { describeProject } from '../project';
 import {
@@ -13,9 +14,12 @@ import {
 import { createSession } from '../runtime';
 import { errorText } from '../shared';
 
-// argv: project module path, then the in-process dispose timeout in ms; the parent always passes both.
+// argv: project module path and the in-process dispose timeout in ms, always; then the run's files dir and URL prefix.
 const modulePath = process.argv[2];
 const disposeTimeoutMs = Number(process.argv[3]);
+const [filesDir, filesUrlPrefix] = process.argv.slice(4);
+const files: RunFiles | undefined =
+	filesDir && filesUrlPrefix ? { dir: filesDir, urlPrefix: filesUrlPrefix } : undefined;
 let session: Session | undefined;
 let queue = Promise.resolve();
 
@@ -46,7 +50,19 @@ async function handle(request: BridgeRequest): Promise<JsonValue> {
 			return asJson(describeProject(await loadProject()));
 		case 'session.start': {
 			if (session) throw new Error('Session already started');
-			session = createSession(await loadProject(), request.payload, { disposeTimeoutMs });
+			session = createSession(await loadProject(), request.payload, {
+				disposeTimeoutMs,
+				...(files && {
+					storeUpload: async file =>
+						(
+							await saveRunFile(
+								files,
+								{ filename: file.filename, content_type: file.contentType ?? 'application/octet-stream' },
+								file.data,
+							)
+						).url,
+				}),
+			});
 			session.observe(event => send({ version: PROTOCOL_VERSION, type: 'event', event }));
 			await session.start();
 			return null;

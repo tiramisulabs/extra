@@ -16,7 +16,7 @@ import {
 import { exportTest, replaySession } from '../runtime';
 import { assertLabVersion, errorText, LAB_VERSION } from '../shared';
 import { listCheckpoints, readCheckpoint, writeCheckpoint } from './checkpoints';
-import { downloadFile, FILE_PREFIX, resolveActionFiles, resolveCheckpointFiles, uploadFile } from './files';
+import { downloadFile, FILE_PREFIX, resolveActionFiles, resolveCheckpointFiles, runFiles, uploadFile } from './files';
 import { isLocalRequest, isPublicOriginRequest } from './guards';
 import { HttpError, readJsonBody, sendJson, validated } from './http';
 import type { HostedConfig, HostOptions } from './index';
@@ -172,14 +172,14 @@ async function startSession(host: HostContext, exchange: Exchange): Promise<void
 	const preset = validated('preset' in input ? input.preset : host.preset, validatePreset);
 	const run = existing ?? host.runs.create(res);
 	exchange.run = run;
-	await enqueue(run, () => startRunSession(host, run, preset));
+	await enqueue(run, () => startRunSession(host, run, preset, requestOrigin(host, req)));
 	sendJson(res, 201, { ok: true });
 }
 
-async function startRunSession(host: HostContext, run: Run, preset: Preset): Promise<void> {
+async function startRunSession(host: HostContext, run: Run, preset: Preset, origin: string): Promise<void> {
 	await stopSession(run);
 	assertActive(run);
-	const session = createChildSession({ ...host.childOptions, preset });
+	const session = createChildSession({ ...host.childOptions, preset, files: runFiles(run, origin) });
 	run.session = session;
 	session.observe(event => forwardSessionEvent(run, session, event));
 	try {

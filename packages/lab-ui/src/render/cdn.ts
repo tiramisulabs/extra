@@ -28,12 +28,15 @@ export function avatarUrl(
 	return `${CDN}/embed/avatars/${Number((BigInt(user.id) >> 22n) % 6n)}.png`;
 }
 
-/** Images and icons a payload links directly (embed thumbnails, footers…): any well-formed HTTPS URL. */
+/**
+ * Images and icons a payload links directly (embed thumbnails, footers…): any well-formed HTTPS URL, or one on the
+ * lab's own origin, where the bot's uploaded files are served even over plain HTTP in local mode.
+ */
 export function mediaUrl(url: string | undefined): string | undefined {
 	if (!url) return undefined;
 	try {
 		const parsed = new URL(url);
-		return parsed.protocol === 'https:' ? parsed.href : undefined;
+		return parsed.protocol === 'https:' || parsed.origin === globalThis.location?.origin ? parsed.href : undefined;
 	} catch {
 		return undefined;
 	}

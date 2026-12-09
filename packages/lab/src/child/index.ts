@@ -1,5 +1,6 @@
 import { type ChildProcess, fork } from 'node:child_process';
 import { resolve } from 'node:path';
+import type { RunFiles } from '../files';
 import type { JsonValue, Preset, Session } from '../index';
 import {
 	type BridgeRequest,
@@ -31,6 +32,8 @@ export interface ChildSessionOptions {
 	startTimeoutMs?: number;
 	disposeTimeoutMs?: number;
 	rpcTimeoutMs?: number;
+	/** Where the bot's uploaded files are kept and served from; without it their attachments link nowhere. */
+	files?: RunFiles;
 }
 type ProcessOptions = Omit<ChildSessionOptions, 'preset'>;
 
@@ -43,10 +46,11 @@ function workerPath(): string {
 	}
 }
 
-/** The worker receives the project module path and the dispose timeout its in-process session uses. */
+/** The worker receives the project module path, the dispose timeout its in-process session uses and the run's files. */
 function forkWorker(options: ProcessOptions, stdin: 'ignore' | 'inherit'): ChildProcess {
 	const disposeTimeoutMs = options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS;
-	return fork(workerPath(), [resolve(options.projectModule), String(disposeTimeoutMs)], {
+	const files = options.files ? [options.files.dir, options.files.urlPrefix] : [];
+	return fork(workerPath(), [resolve(options.projectModule), String(disposeTimeoutMs), ...files], {
 		cwd: options.cwd,
 		execArgv: options.execArgv ?? process.execArgv,
 		env: childEnvironment(options),

@@ -226,6 +226,16 @@ class CreateChannel extends Command {
 	}
 }
 const CreateChannelCommand = Declare({ name: 'create-channel', description: 'Create channel' })(CreateChannel);
+class Upload extends Command {
+	async run(ctx) {
+		await ctx.client.proxy.channels(ctx.channelId).messages.post({
+			body: { content: 'report' },
+			files: [{ filename: 'report.png', data: Buffer.from('png bytes') }],
+		});
+		await ctx.write({ content: 'uploaded' });
+	}
+}
+const UploadCommand = Declare({ name: 'upload', description: 'Upload a file' })(Upload);
 class PrivateButton extends ComponentCommand {
 	componentType = 'Button';
 	customId = 'private';
@@ -268,9 +278,10 @@ const project = defineProject({
 	name: 'fixture',
 	scenarios: [scenario],
 	inspect: { fixture: ctx => ({ label: ctx.params.label }) },
-	bot: async ({ world }) => {
+	bot: async ({ world, storeUpload }) => {
 		liveBot = await createMockBot({
 			world,
+			storeUpload,
 			commands: [
 				ReadFileCommand,
 				AdvancedFormCommand,
@@ -281,6 +292,7 @@ const project = defineProject({
 				PrivatePanelCommand,
 				SupportCommand,
 				CreateChannelCommand,
+				UploadCommand,
 			],
 			components: [PrivateButton],
 		});
