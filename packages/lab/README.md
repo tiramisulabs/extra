@@ -241,7 +241,7 @@ slipher-lab --project dist/lab/project.js --host 0.0.0.0 --port 8080 \
   --public-origin https://lab.example.com --access trusted-proxy --build-revision "$GIT_SHA"
 ```
 
-Each browser gets an isolated run, tracked by an HttpOnly cookie. `--max-runs`, `--idle-ttl-ms` and `--max-run-ms` bound how many runs exist and how long they last. The child process receives only `PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, `NODE_ENV` and the variables listed with `--child-env NAME`.
+Each browser gets an isolated run, tracked by an HttpOnly cookie. `--max-runs`, `--idle-ttl-ms` and `--max-run-ms` bound how many runs exist and how long they last. With `--runs shared`, every visitor works in the same run instead, as in local mode: it never expires, one person's Start or Stop is everyone's, and the run limits do not apply. Use it when the bot's world must be one, for example when the preview's own backend writes to it. The child process receives only `PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, `NODE_ENV` and the variables listed with `--child-env NAME`.
 
 Checkpoints are tied to their run and the build revision. They are removed when the run ends or the host restarts, so export anything worth keeping.
 

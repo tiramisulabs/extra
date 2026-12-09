@@ -13,7 +13,7 @@ export interface HostLimits {
 	maxRunMs: number;
 }
 
-/** How requests map to runs: local mode has a single run, hosted mode one per browser cookie. */
+/** How requests map to runs: local mode and shared hosted runs have a single run, per-browser hosted runs one per cookie. */
 export interface RunScope {
 	readonly limits?: HostLimits;
 	/** Local mode's only run, which also receives `session-error` events for failures outside any run. */
@@ -29,7 +29,7 @@ export interface RunScope {
 	close(): Promise<void>;
 }
 
-/** Local mode has one run that never ends; it also receives errors raised outside a route. */
+/** One run that never ends, for local mode and shared hosted runs; it also receives errors raised outside a route. */
 export class LocalRuns implements RunScope {
 	readonly local: Run;
 

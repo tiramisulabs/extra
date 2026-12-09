@@ -9,7 +9,7 @@ import { errorText } from '../shared';
 import { type BuildInfo, type HostAccess, type HostedOptions, startHost } from './index';
 
 const USAGE =
-	'Usage: slipher-lab --project <module> [--pr <snapshot.json>] [--cwd <dir>] [--data <dir>] [--port N] [--host <address>] [--rpc-timeout-ms N] [--node-arg <arg>]... [--ui <dir>] [--public-origin <url> --access trusted-proxy|basic] [--max-runs N] [--idle-ttl-ms N] [--max-run-ms N] [--child-env NAME]... [--export-module <spec>] [--build-revision <rev>] [--build-ref <ref>] [--build-url <url>] [--build-time <iso>]';
+	'Usage: slipher-lab --project <module> [--pr <snapshot.json>] [--cwd <dir>] [--data <dir>] [--port N] [--host <address>] [--rpc-timeout-ms N] [--node-arg <arg>]... [--ui <dir>] [--public-origin <url> --access trusted-proxy|basic] [--runs per-browser|shared] [--max-runs N] [--idle-ttl-ms N] [--max-run-ms N] [--child-env NAME]... [--export-module <spec>] [--build-revision <rev>] [--build-ref <ref>] [--build-url <url>] [--build-time <iso>]';
 
 function usage(): never {
 	throw new Error(USAGE);
@@ -27,6 +27,7 @@ interface CliArgs {
 	nodeArgs: string[];
 	publicOrigin?: string;
 	access?: string;
+	runs?: string;
 	maxRuns?: number;
 	idleTtlMs?: number;
 	maxRunMs?: number;
@@ -51,6 +52,7 @@ const FLAGS = new Map<string, (args: CliArgs, value: string) => void>([
 	['--node-arg', (args, value) => args.nodeArgs.push(value)],
 	['--public-origin', (args, value) => (args.publicOrigin = value)],
 	['--access', (args, value) => (args.access = value)],
+	['--runs', (args, value) => (args.runs = value)],
 	['--max-runs', (args, value) => (args.maxRuns = Number(value))],
 	['--idle-ttl-ms', (args, value) => (args.idleTtlMs = Number(value))],
 	['--max-run-ms', (args, value) => (args.maxRunMs = Number(value))],
@@ -85,8 +87,10 @@ function parseArgs(argv: string[]): CliArgs & { projectModule: string } {
 	if (args.publicOrigin) {
 		// Custom authorization callbacks are API-only; Basic login is also available through the CLI.
 		if (!['trusted-proxy', 'basic'].includes(args.access ?? '') || !args.buildRevision) usage();
+		if (args.runs !== undefined && !['per-browser', 'shared'].includes(args.runs)) usage();
 	} else if (
 		args.access !== undefined ||
+		args.runs !== undefined ||
 		args.maxRuns !== undefined ||
 		args.idleTtlMs !== undefined ||
 		args.maxRunMs !== undefined ||
@@ -109,13 +113,14 @@ function buildInfo({ buildRevision, buildRef, buildUrl, buildTime }: CliArgs): B
 function hostedOptions({
 	publicOrigin,
 	access: mode,
+	runs,
 	maxRuns,
 	idleTtlMs,
 	maxRunMs,
 }: CliArgs): HostedOptions | undefined {
 	if (!publicOrigin) return undefined;
 	const access: HostAccess = mode === 'basic' ? basicAccess() : { mode: 'trusted-proxy' };
-	return { publicOrigin, access, maxRuns, idleTtlMs, maxRunMs };
+	return { publicOrigin, access, runs: runs as HostedOptions['runs'], maxRuns, idleTtlMs, maxRunMs };
 }
 
 function basicAccess(): HostAccess {
