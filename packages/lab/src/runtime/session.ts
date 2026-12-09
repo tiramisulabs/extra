@@ -4,6 +4,7 @@ import {
 	createMockBot,
 	type MockBot,
 	type MockBotEvent,
+	type MockBotOptions,
 	mockWorld,
 	type WorldBuilder,
 } from '@slipher/testing';
@@ -65,7 +66,7 @@ function defaultPreset<R>(project: Project<R>): Preset {
 export function createSession<R>(
 	project: Project<R>,
 	preset: Preset = defaultPreset(project),
-	options: { disposeTimeoutMs?: number } = {},
+	options: { disposeTimeoutMs?: number; storeUpload?: MockBotOptions['storeUpload'] } = {},
 ): Session {
 	const disposeTimeoutMs = options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS;
 	const observers = createObservers();
@@ -102,7 +103,7 @@ export function createSession<R>(
 	const startRun = async (): Promise<void> => {
 		const acquired: Acquired = {};
 		try {
-			const run = await bootRun(project, preset, acquired, event => emit(sessionEventOf(event)));
+			const run = await bootRun(project, preset, acquired, event => emit(sessionEventOf(event)), options.storeUpload);
 			const { params, services } = run.context;
 			log.preset = {
 				scenario: { ...preset.scenario },
@@ -240,6 +241,7 @@ async function bootRun<R>(
 	preset: Preset,
 	acquired: Acquired,
 	onBotEvent: (event: MockBotEvent) => void,
+	storeUpload?: MockBotOptions['storeUpload'],
 ): Promise<ActiveRun<R>> {
 	const scenario = findScenario(project, preset);
 	const layers = project.setup && scenario !== project.setup ? [project.setup, scenario] : [scenario];
@@ -257,8 +259,8 @@ async function bootRun<R>(
 		if (!refs[name]) throw new Error(`Preset overrides unknown ref "${name}"`);
 
 	// A project may return a ready MockBot (to keep a handle on it) or the options to create one.
-	const provided = (await project.bot?.({ world: builder, resources })) ?? { loadFromConfig: true };
-	const bot = 'actor' in provided ? provided : await createMockBot({ ...provided, world: builder });
+	const provided = (await project.bot?.({ world: builder, resources, storeUpload })) ?? { loadFromConfig: true };
+	const bot = 'actor' in provided ? provided : await createMockBot({ storeUpload, ...provided, world: builder });
 	acquired.closeBot = () => bot.close();
 	acquired.stopObserving = bot.observe(onBotEvent);
 

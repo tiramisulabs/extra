@@ -84,7 +84,15 @@ export interface Project<R = unknown> {
 		setup: (ctx: { preset: Preset }) => R | Promise<R>;
 		dispose: (resources: R) => void | Promise<void>;
 	};
-	bot?: (ctx: { world: WorldBuilder; resources: R }) => MockBotOptions | MockBot | Promise<MockBotOptions | MockBot>;
+	/**
+	 * The bot to drive. Returned options get the lab's `storeUpload`, which keeps the files the bot uploads so the UI
+	 * shows them; a project that creates its own MockBot passes `storeUpload` to it for the same.
+	 */
+	bot?: (ctx: {
+		world: WorldBuilder;
+		resources: R;
+		storeUpload?: MockBotOptions['storeUpload'];
+	}) => MockBotOptions | MockBot | Promise<MockBotOptions | MockBot>;
 	services?: Record<
 		string,
 		{ default: string; variants: Record<string, (ctx: ScenarioContext<R>) => void | Promise<void>> }

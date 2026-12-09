@@ -1,4 +1,5 @@
 import { PermissionFlagsBits } from 'seyfert';
+import type { UploadedFile } from './contracts';
 import { type ApiMember, apiChannel, apiGuild, apiUser } from './payloads';
 import { computeChannelPermissions } from './permissions';
 import {
@@ -27,6 +28,7 @@ export interface WorldDefaultHooks {
 	state: WorldState;
 	botId: string;
 	applicationId: string;
+	storeUpload?: (file: UploadedFile) => string | Promise<string>;
 }
 
 export function bodyRecord(body: PendingAction['body']): Record<string, unknown> {

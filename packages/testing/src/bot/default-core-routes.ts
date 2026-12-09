@@ -20,6 +20,7 @@ import { assertAttachmentRefs } from './message-validation';
 import { apiChannel, apiMember, apiMessage, apiUser, apiWebhook } from './payloads';
 import { apiError, DiscordErrors, type RouteResponder } from './rest';
 import { Routes } from './routes';
+import { withUploads } from './uploads';
 
 export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 	const {
@@ -40,6 +41,13 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 		requireChannelPerm,
 		requireThreadPerm,
 	} = context;
+	const uploads = (body: Record<string, unknown>, files: unknown, channelId?: string, messageId?: string) =>
+		withUploads(
+			body,
+			files,
+			channelId && messageId ? hooks.state.rawMessage(channelId, messageId)?.attachments : undefined,
+			hooks.storeUpload,
+		);
 	rest.intercept(Routes.fetchMembers, (pending, params) => {
 		requireGuild(params.guildId);
 		const after = queryString(pending.query?.after);
@@ -198,7 +206,7 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 	// Gateway reply transport: seyfert posts the interaction callback here. Materialize the original
 	// message synchronously (so an in-run fetchResponse sees it) and, when the caller asked for
 	// with_response, return the resource so editOrReply(body, true) resolves to a real message.
-	rest.intercept(Routes.interactionCallback, (pending, params) => {
+	rest.intercept(Routes.interactionCallback, async (pending, params) => {
 		const body = bodyRecord(pending.body) as { type?: number; data?: Record<string, unknown> };
 		// F18: reject callback types Discord forbids for the originating interaction. Update callbacks (6/7) are
 		// only legal for component (3) and modal-submit (5) interactions, never an application command (2); a
@@ -253,7 +261,11 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 				// editResponse in the same handler edits the already-updated message instead of overwriting it last.
 				if (body.type === 7) {
 					assertAttachmentRefs(body.data ?? {}, pending.files);
-					hooks.state.editMessage(source.channelId, source.messageId, body.data ?? {});
+					hooks.state.editMessage(
+						source.channelId,
+						source.messageId,
+						await uploads(body.data ?? {}, pending.files, source.channelId, source.messageId),
+					);
 				}
 			}
 			return callbackResult();
@@ -285,7 +297,12 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 		assertAttachmentRefs(body.data ?? {}, pending.files);
 		const channelId = hooks.state.channelForToken(params.token);
 		if (!channelId) return callbackResult();
-		const message = hooks.state.addOriginalResponse(params.token, channelId, body.data ?? {}, hooks.botId);
+		const message = hooks.state.addOriginalResponse(
+			params.token,
+			channelId,
+			await uploads(body.data ?? {}, pending.files),
+			hooks.botId,
+		);
 		// WorldState keeps nested Discord payload arrays intentionally loose, but addOriginalResponse just
 		// normalized this message from the typed interaction body; narrow it at the authoritative REST boundary.
 		return callbackResult({ type: body.type, message: message as APIMessage });
@@ -345,18 +362,18 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 		return existing ?? apiChannel({ id: params.channelId });
 	});
 
-	rest.intercept(Routes.createMessage, (pending, params) => {
+	rest.intercept(Routes.createMessage, async (pending, params) => {
 		requireChannel(params.channelId);
 		assertAttachmentRefs(bodyRecord(pending.body), pending.files);
 		const channel = world?.channels.find(entry => entry.id === params.channelId);
 		if (channel?.type === 4) apiError(DiscordErrors.CannotExecuteOnChannelType);
 		if (channel?.thread_metadata?.archived) apiError(DiscordErrors.ThreadArchived);
-		const view = hooks.state.addMessage(params.channelId, bodyRecord(pending.body));
+		const view = hooks.state.addMessage(params.channelId, await uploads(bodyRecord(pending.body), pending.files));
 		return (
 			hooks.state.rawMessage(params.channelId, view.id) ?? apiMessage({ id: view.id, channelId: params.channelId })
 		);
 	});
-	rest.intercept(Routes.editMessage, (pending, params) => {
+	rest.intercept(Routes.editMessage, async (pending, params) => {
 		// F13: editing a non-existent message is a 404, and a message the bot did not author can never be edited
 		// (Discord forbids editing others' messages outright) — a 403. Worldless mode stays lenient (synthesize).
 		if (world) {
@@ -367,7 +384,11 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 			}
 		}
 		assertAttachmentRefs(bodyRecord(pending.body), pending.files);
-		hooks.state.editMessage(params.channelId, params.messageId, bodyRecord(pending.body));
+		hooks.state.editMessage(
+			params.channelId,
+			params.messageId,
+			await uploads(bodyRecord(pending.body), pending.files, params.channelId, params.messageId),
+		);
 		return (
 			hooks.state.rawMessage(params.channelId, params.messageId) ??
 			apiMessage({ id: params.messageId, channelId: params.channelId, ...bodyRecord(pending.body) })
@@ -444,29 +465,39 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 		}
 		return hooks.state.messageForToken(params.interactionToken) ?? apiMessage();
 	});
-	rest.intercept(Routes.editOriginalResponse, (pending, params) => {
+	rest.intercept(Routes.editOriginalResponse, async (pending, params) => {
 		requireInteractionWebhook(params.applicationId, params.interactionToken);
 		assertAttachmentRefs(bodyRecord(pending.body), pending.files);
-		return hooks.state.upsertOriginalResponse(params.interactionToken, bodyRecord(pending.body), hooks.botId);
+		const original = hooks.state.messageForToken(params.interactionToken);
+		return hooks.state.upsertOriginalResponse(
+			params.interactionToken,
+			await withUploads(bodyRecord(pending.body), pending.files, original?.attachments, hooks.storeUpload),
+			hooks.botId,
+		);
 	});
 	rest.intercept(Routes.deleteOriginalResponse, (_pending, params) => {
 		requireInteractionWebhook(params.applicationId, params.interactionToken);
 		hooks.state.deleteOriginalResponse(params.interactionToken);
 	});
-	rest.intercept(Routes.editWebhookMessage, (pending, params) => {
+	rest.intercept(Routes.editWebhookMessage, async (pending, params) => {
 		const channelId = resolveWebhookChannel(params.applicationId, params.interactionToken);
 		if (channelId) {
 			requireMessage(channelId, params.messageId);
 			assertAttachmentRefs(bodyRecord(pending.body), pending.files);
-			hooks.state.editMessage(channelId, params.messageId, bodyRecord(pending.body));
+			hooks.state.editMessage(
+				channelId,
+				params.messageId,
+				await uploads(bodyRecord(pending.body), pending.files, channelId, params.messageId),
+			);
 			return hooks.state.rawMessage(channelId, params.messageId);
 		}
 		requireInteractionWebhook(params.applicationId, params.interactionToken);
 		assertAttachmentRefs(bodyRecord(pending.body), pending.files);
+		const message = hooks.state.webhookMessage(params.interactionToken, params.messageId);
 		return hooks.state.editWebhookMessage(
 			params.interactionToken,
 			params.messageId,
-			bodyRecord(pending.body),
+			await withUploads(bodyRecord(pending.body), pending.files, message?.attachments, hooks.storeUpload),
 			hooks.botId,
 		);
 	});
@@ -480,16 +511,20 @@ export function registerCoreWorldRoutes(context: WorldDefaultContext): void {
 		requireInteractionWebhook(params.applicationId, params.interactionToken);
 		hooks.state.deleteWebhookMessage(params.interactionToken, params.messageId);
 	});
-	rest.intercept(Routes.followup, (pending, params) => {
+	rest.intercept(Routes.followup, async (pending, params) => {
 		// Same route shape as a webhook execute. A registered webhook id (or the `wh-` sendLog encoding)
 		// resolves to a channel; otherwise it is an interaction followup.
 		assertAttachmentRefs(bodyRecord(pending.body), pending.files);
 		const webhookChannel = resolveWebhookChannel(params.applicationId, params.interactionToken);
 		if (webhookChannel) {
-			const view = hooks.state.addMessage(webhookChannel, bodyRecord(pending.body));
+			const view = hooks.state.addMessage(webhookChannel, await uploads(bodyRecord(pending.body), pending.files));
 			return hooks.state.rawMessage(webhookChannel, view.id) ?? apiMessage();
 		}
 		requireInteractionWebhook(params.applicationId, params.interactionToken);
-		return hooks.state.addFollowup(params.interactionToken, bodyRecord(pending.body), hooks.botId);
+		return hooks.state.addFollowup(
+			params.interactionToken,
+			await uploads(bodyRecord(pending.body), pending.files),
+			hooks.botId,
+		);
 	});
 }

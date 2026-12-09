@@ -58,6 +58,7 @@ export {
 	type SlashCommandClass,
 	type SlashOptionsOf,
 	type TargetFor,
+	type UploadedFile,
 	type UserMenuResult,
 } from './bot';
 export {

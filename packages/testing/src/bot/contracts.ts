@@ -599,6 +599,13 @@ export type MockEvent = Omit<ClientEvent, 'data'> & {
 	data: Omit<ClientEvent['data'], 'once'> & { once?: boolean };
 };
 
+/** A file the bot uploaded with a message, as {@link MockBotOptions.storeUpload} receives it. */
+export interface UploadedFile {
+	filename: string;
+	contentType?: string;
+	data: Uint8Array;
+}
+
 /** Options used to boot an in-process Seyfert client without network transport. */
 export interface MockBotOptions {
 	/**
@@ -698,6 +705,11 @@ export interface MockBotOptions {
 	 * source without the thunk, instead inline this package in your runner (e.g. vitest `server.deps.inline`).
 	 */
 	loadModule?: (path: string) => Promise<unknown>;
+	/**
+	 * Keeps the bytes of each file the bot uploads with a message and returns the URL its attachment links to.
+	 * Every upload becomes an attachment either way; without this its URL points nowhere.
+	 */
+	storeUpload?: (file: UploadedFile) => string | Promise<string>;
 	/** Explicit components directory; overrides config-resolved component locations. */
 	componentsDir?: string;
 	/** Explicit events directory; overrides config-resolved event locations. */

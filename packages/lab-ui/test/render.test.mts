@@ -173,6 +173,14 @@ test('markdown, buttons, and CDN helpers load custom emojis and reject unsafe UR
 	assert.equal(mediaUrl('http://example.com/x.png'), undefined);
 	assert.equal(mediaUrl('javascript:alert(1)'), undefined);
 	assert.equal(mediaUrl('https://i.imgur.com/icon.png'), 'https://i.imgur.com/icon.png');
+	const labFile = 'http://127.0.0.1:4173/api/files/local/abc/report.png';
+	Object.defineProperty(globalThis, 'location', { value: { origin: 'http://127.0.0.1:4173' }, configurable: true });
+	try {
+		assert.equal(mediaUrl(labFile), labFile);
+		assert.equal(mediaUrl('http://127.0.0.1:9999/api/files/local/abc/report.png'), undefined);
+	} finally {
+		Reflect.deleteProperty(globalThis, 'location');
+	}
 });
 
 test('ephemeral messages never merge into previous messages and only the owner sees Dismiss', () => {

@@ -1,10 +1,9 @@
-import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, unlink, writeFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { DiscordEpoch } from 'seyfert/lib/common';
+import { type RunFiles, saveRunFile } from '../files';
 import type { Checkpoint, LabAction, ModalAttachment } from '../index';
 import { HttpError, isErrnoCode } from './http';
 import { assertActive, type Run } from './run';
@@ -13,8 +12,13 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const ASSET_ID = /^[a-f0-9]{64}$/;
 export const FILE_PREFIX = '/api/files/';
 
+/** Where a run's files live and the URLs this host serves them under. */
+export function runFiles(run: Run, origin: string): RunFiles {
+	return { dir: resolve(run.checkpointsDir, 'files'), urlPrefix: `${origin}${FILE_PREFIX}${run.id || 'local'}/` };
+}
+
 function fileUrl(origin: string, run: Run, asset: string, filename: string): string {
-	return `${origin}${FILE_PREFIX}${run.id || 'local'}/${asset}/${encodeURIComponent(filename)}`;
+	return `${runFiles(run, origin).urlPrefix}${asset}/${encodeURIComponent(filename)}`;
 }
 
 /** Files live beside checkpoints, outside the JSON/RPC payload. */
@@ -39,30 +43,9 @@ export async function uploadFile(run: Run, req: IncomingMessage, origin: string)
 		chunks.push(bytes);
 	}
 	assertActive(run);
-	const asset = randomBytes(32).toString('hex');
-	const dir = resolve(run.checkpointsDir, 'files');
-	await mkdir(dir, { recursive: true });
-	assertActive(run);
-	const file: ModalAttachment = {
-		id: String(((BigInt(Date.now()) - DiscordEpoch) << 22n) | BigInt(randomBytes(3).readUIntBE(0, 3) & 0x3fffff)),
-		asset,
-		filename,
-		size,
-		content_type: contentType,
-		url: fileUrl(origin, run, asset, filename),
-	};
-	const bytesPath = resolve(dir, `${asset}.bin`),
-		metadataPath = resolve(dir, `${asset}.json`);
-	try {
-		await writeFile(bytesPath, Buffer.concat(chunks), { flag: 'wx' });
-		assertActive(run);
-		await writeFile(metadataPath, JSON.stringify(file), { flag: 'wx' });
-		assertActive(run);
-		return file;
-	} catch (error) {
-		await Promise.all([unlink(bytesPath).catch(() => undefined), unlink(metadataPath).catch(() => undefined)]);
-		throw error;
-	}
+	return saveRunFile(runFiles(run, origin), { filename, content_type: contentType }, Buffer.concat(chunks), () =>
+		assertActive(run),
+	);
 }
 
 async function readFileMetadata(run: Run, asset: string): Promise<ModalAttachment> {

@@ -33,6 +33,7 @@ describe('message attachments, refs and references', () => {
 		const result = await bot.slash({ name: 'upload-flow', guildId: guild.id, channel, user: actor.user });
 
 		const messages = bot.world.all.message({ channelId: channel.id });
+		console.log(JSON.stringify(messages.map(m => [m.content, m.attachments])));
 		const sent = messages.find(message => message.content === 'see file');
 		expect(sent?.attachments).toHaveLength(1);
 		expect(sent?.attachments[0]).toMatchObject({ filename: 'report.pdf' });
@@ -52,6 +53,66 @@ describe('message attachments, refs and references', () => {
 		);
 		expect(urlView).toMatchObject({ filename: 'remote.png', data: 'https://cdn.example.com/a.png' });
 		expect(urlView.size).toBeUndefined();
+	});
+
+	test('raw uploads become attachments, an edit keeps or replaces them, and storeUpload hosts the bytes', async () => {
+		const { world, guild, actor, channel } = seedGuildFixture('att-raw');
+
+		@Declare({ name: 'raw-upload', description: 'uploads files without attachment metadata' })
+		class RawUpload extends Command {
+			async run(ctx: CommandContext) {
+				const messages = ctx.client.proxy.channels(channel.id).messages;
+				const kept = await messages.post({
+					body: { content: 'calendar' },
+					files: [{ filename: 'calendar.png', data: Buffer.from('png') }],
+				});
+				await messages(kept.id).patch({ body: {}, files: [{ filename: 'notes.txt', data: Buffer.from('hi') }] });
+				const replaced = await ctx.client.messages.write(channel.id, {
+					content: 'replaced',
+					files: [{ filename: 'old.png', data: Buffer.from('old') }],
+				});
+				await ctx.client.messages.edit(replaced.id, channel.id, {
+					attachments: [],
+					files: [{ filename: 'new.png', data: Buffer.from('new!') }],
+				});
+			}
+		}
+
+		const stored: string[] = [];
+		await using bot = await createMockBot({
+			commands: [RawUpload],
+			world,
+			storeUpload: file => {
+				stored.push(`${file.filename}:${file.contentType}:${Buffer.from(file.data).toString()}`);
+				return `https://files.example.test/${file.filename}`;
+			},
+		});
+		await bot.slash({ name: 'raw-upload', guildId: guild.id, channel, user: actor.user });
+
+		const messages = bot.world.all.message({ channelId: channel.id });
+		expect(messages.find(message => message.content === 'calendar')?.attachments).toEqual([
+			expect.objectContaining({
+				filename: 'calendar.png',
+				size: 3,
+				contentType: 'image/png',
+				url: 'https://files.example.test/calendar.png',
+			}),
+			expect.objectContaining({
+				filename: 'notes.txt',
+				size: 2,
+				contentType: 'application/octet-stream',
+				url: 'https://files.example.test/notes.txt',
+			}),
+		]);
+		expect(messages.find(message => message.content === 'replaced')?.attachments).toEqual([
+			expect.objectContaining({ filename: 'new.png', size: 4 }),
+		]);
+		expect(stored).toEqual([
+			'calendar.png:image/png:png',
+			'notes.txt:application/octet-stream:hi',
+			'old.png:image/png:old',
+			'new.png:image/png:new!',
+		]);
 	});
 
 	test('attachment:// refs validate embed images and V2 accessories while allowing uploaded files and literal copy', async () => {

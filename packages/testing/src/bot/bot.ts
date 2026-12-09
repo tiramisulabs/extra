@@ -372,6 +372,7 @@ export async function createMockBot(options: MockBotOptions = {}): Promise<MockB
 		state,
 		botId: client.botId,
 		applicationId: client.applicationId,
+		storeUpload: options.storeUpload,
 	});
 	rest.markDefaultsBaseline();
 
