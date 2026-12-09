@@ -1032,6 +1032,17 @@ code {
 	gap: 4px;
 	max-width: 520px;
 }
+/* Discord sizes a gallery by its item count: a single item spans the whole gallery. */
+.media-gallery:has(> :only-child) {
+	grid-template-columns: 1fr;
+}
+.gallery-image {
+	display: block;
+	width: 100%;
+	height: 100%;
+	border-radius: 4px;
+	object-fit: cover;
+}
 .file-placeholder {
 	justify-items: start;
 	max-width: 420px;
