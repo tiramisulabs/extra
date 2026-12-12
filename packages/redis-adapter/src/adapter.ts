@@ -367,6 +367,15 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 	client: RedisClientType;
 	namespace: string;
 
+	/** Scripts sent with EVALSHA whose reply has not been handled yet. */
+	private unhandledScriptReplies = 0;
+	/** Scripts called while a NOSCRIPT retry is pending, sent in call order once every earlier reply is handled. */
+	private deferredScripts: (() => void)[] | undefined;
+	/** Number of scripts sent with EVALSHA so far. */
+	private sentScripts = 0;
+	/** Value of sentScripts when every cache script was last reloaded after a NOSCRIPT. */
+	private scriptsReloadedAfter = 0;
+
 	constructor(
 		data?: ({ client: RedisClientType } | { redisOptions: RedisClientOptions }) & RedisAdapterOptions,
 		supportsAtomicCooldowns: SupportsAtomicCooldowns = true as SupportsAtomicCooldowns,
@@ -394,13 +403,51 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 		return this.buildKey(RELATIONSHIP_OWNERS);
 	}
 
-	protected async runScript<T>(script: string, keys: string[], args: string[]): Promise<T> {
+	/**
+	 * Sends a cache script before returning. One connection runs commands in the order they are sent, so scripts
+	 * apply in call order; callers must not await anything between their public entry point and this call.
+	 */
+	protected runScript<T>(script: string, keys: string[], args: string[]): Promise<T> {
 		const options = { arguments: args, keys };
+		const deferred = this.deferredScripts;
+		if (!deferred) return this.sendScript<T>(script, options);
+		return new Promise<T>((resolve, reject) => {
+			deferred.push(() => this.sendScript<T>(script, options).then(resolve, reject));
+		});
+	}
+
+	private async sendScript<T>(script: string, options: { arguments: string[]; keys: string[] }): Promise<T> {
+		this.unhandledScriptReplies++;
+		const sent = ++this.sentScripts;
+		let pending = true;
+		const handled = () => {
+			if (!pending) return;
+			pending = false;
+			if (--this.unhandledScriptReplies > 0 || !this.deferredScripts) return;
+			const deferred = this.deferredScripts;
+			this.deferredScripts = undefined;
+			for (const send of deferred) send();
+		};
 		try {
 			return (await this.client.evalSha(CACHE_SCRIPT_SHAS.get(script)!, options)) as T;
 		} catch (error) {
 			if (!isNoScriptError(error)) throw error;
-			return (await this.client.eval(script, options)) as T;
+			// Redis ran nothing, and the EVAL below reloads the script: a script sent from now on could run before this
+			// retry. Hold new scripts until every earlier reply is handled, so retries are sent first, in call order.
+			this.deferredScripts ??= [];
+			// EVAL reloads only its own script. While some scripts are loaded and others are not, a later EVALSHA of a
+			// loaded script runs before the retry of an earlier one whose script is missing. Reload every script now, unless
+			// a reload was already sent after this EVALSHA: EVALSHAs sent before the reload reach Redis first, fail the same
+			// way and are retried in call order, and those sent after it succeed.
+			if (sent > this.scriptsReloadedAfter) {
+				this.scriptsReloadedAfter = this.sentScripts;
+				for (const cached of CACHE_SCRIPTS) this.client.scriptLoad(cached).catch(() => undefined);
+			}
+			const retry = this.client.eval(script, options);
+			handled();
+			return (await retry) as T;
+		} finally {
+			handled();
 		}
 	}
 
@@ -442,13 +489,9 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 	}
 
 	protected async runBulk<T>(items: T[], operation: (item: T) => Promise<unknown>) {
-		const failures: unknown[] = [];
-		await this.runInBatches(items, async batch => {
-			const results = await Promise.allSettled(batch.map(operation));
-			for (const result of results) {
-				if (result.status === 'rejected') failures.push(result.reason);
-			}
-		});
+		// Start every operation before awaiting any, so a call made after this one cannot run first.
+		const results = await Promise.allSettled(items.map(operation));
+		const failures = results.flatMap(result => (result.status === 'rejected' ? [result.reason] : []));
 		if (failures.length) {
 			throw new AggregateError(failures, `RedisAdapter bulk operation failed for ${failures.length} entries`);
 		}
@@ -506,10 +549,6 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 		return result === null ? undefined : Number(result);
 	}
 
-	protected async readBeforePatch(key: string) {
-		return this.get(key);
-	}
-
 	protected async writeEntry(
 		key: string,
 		relationship: AdapterRelationship,
@@ -518,7 +557,6 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 		returnValue = false,
 	) {
 		const { fields, logicalFields } = encoded;
-		if (!replace) await this.readBeforePatch(key);
 		const expiration = this.getExpirationPolicy(key);
 		const observedAt = Date.now();
 		const result = await this.runScript<unknown[]>(
@@ -554,23 +592,11 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 		entries: EncodedWrite[],
 		returnValues: readonly boolean[] = [],
 	): Promise<WriteOutcome[]> {
-		const outcomes = new Array<WriteOutcome>(entries.length);
-		if (entries.some(entry => !entry.replace)) {
-			const preflights = await Promise.allSettled(
-				entries.map(entry => (entry.replace ? Promise.resolve() : this.readBeforePatch(entry.key))),
-			);
-			for (const [index, preflight] of preflights.entries()) {
-				if (preflight.status === 'rejected') outcomes[index] = { reason: preflight.reason, status: 'rejected' };
-			}
-		}
-		const submitted: Array<{ entry: EncodedWrite; index: number; returnValue: boolean }> = [];
-		for (const [index, entry] of entries.entries()) {
-			if (!outcomes[index]) submitted.push({ entry, index, returnValue: returnValues[index] ?? false });
-		}
-		if (!submitted.length) return outcomes;
+		if (!entries.length) return [];
 
 		const keys = [this.relationshipOwnersKey];
-		const payload = submitted.map(({ entry, returnValue }) => {
+		const payload = entries.map((entry, index) => {
+			const returnValue = returnValues[index] ?? false;
 			keys.push(this.buildKey(entry.key), this.relationshipKey(entry.relationship[0]));
 			const expiration = this.getExpirationPolicy(entry.key);
 			return [
@@ -587,42 +613,32 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 		});
 		const observedAt = Date.now();
 		const replies = await this.runScript<unknown[]>(BULK_WRITE_SCRIPT, keys, [JSON.stringify(payload)]);
-		if (!Array.isArray(replies) || replies.length !== submitted.length) {
+		if (!Array.isArray(replies) || replies.length !== entries.length) {
 			throw new TypeError('RedisAdapter expected the bulk write script to return one result per entry');
 		}
-		for (const [submittedIndex, reply] of replies.entries()) {
-			const { index, returnValue } = submitted[submittedIndex]!;
+		return replies.map((reply, index): WriteOutcome => {
 			if (!Array.isArray(reply) || (reply[0] !== 'ok' && reply[0] !== 'error')) {
 				throw new TypeError('RedisAdapter expected a valid bulk write result');
 			}
-			if (reply[0] === 'error') {
-				outcomes[index] = { reason: new Error(String(reply[1])), status: 'rejected' };
-			} else if (returnValue) {
-				outcomes[index] = {
-					result: { ...this.parseWriteResult([reply[1], reply[2]]), observedAt },
-					status: 'fulfilled',
-				};
-			} else {
-				outcomes[index] = { status: 'fulfilled' };
-			}
-		}
-		return outcomes;
+			if (reply[0] === 'error') return { reason: new Error(String(reply[1])), status: 'rejected' };
+			if (!returnValues[index]) return { status: 'fulfilled' };
+			return { result: { ...this.parseWriteResult([reply[1], reply[2]]), observedAt }, status: 'fulfilled' };
+		});
 	}
 
 	protected async settleEncodedBatches(
 		entries: EncodedWrite[],
 		operation: (batch: EncodedWrite[]) => Promise<WriteOutcome[]>,
 	) {
-		const failures: unknown[] = [];
-		await this.runInBatches(entries, async batch => {
-			try {
-				const outcomes = await operation(batch);
-				for (const outcome of outcomes) {
-					if (outcome.status === 'rejected') failures.push(outcome.reason);
-				}
-			} catch (error) {
-				failures.push(...batch.map(() => error));
-			}
+		// Send every chunk before awaiting any reply, so a call made after this one cannot run before a later chunk.
+		const batches: EncodedWrite[][] = [];
+		for (let offset = 0; offset < entries.length; offset += BULK_BATCH_SIZE) {
+			batches.push(entries.slice(offset, offset + BULK_BATCH_SIZE));
+		}
+		const settled = await Promise.allSettled(batches.map(operation));
+		const failures = settled.flatMap((result, index) => {
+			if (result.status === 'rejected') return batches[index]!.map(() => result.reason);
+			return result.value.flatMap(outcome => (outcome.status === 'rejected' ? [outcome.reason] : []));
 		});
 		if (failures.length) {
 			throw new AggregateError(failures, `RedisAdapter bulk operation failed for ${failures.length} entries`);
@@ -719,22 +735,30 @@ export class RedisAdapter<SupportsAtomicCooldowns extends boolean = true> implem
 	}
 
 	async removeToRelationship(to: string, keys: string | string[]): Promise<void> {
-		for (const id of Array.isArray(keys) ? keys : [keys]) {
-			await this.removeRelationshipMember(to, id);
-		}
+		const ids = Array.isArray(keys) ? keys : [keys];
+		const results = await Promise.allSettled(ids.map(id => this.removeRelationshipMember(to, id)));
+		const failure = results.find(result => result.status === 'rejected');
+		if (failure) throw failure.reason;
 	}
 
 	async removeRelationship(to: string | string[]): Promise<void> {
-		for (const relationship of Array.isArray(to) ? to : [to]) {
-			if (!relationship.includes('*')) {
-				await this.removeExactRelationship(relationship);
-				continue;
-			}
+		const relationships = Array.isArray(to) ? to : [to];
+		// Exact relationships are sent before the first await. A wildcard must scan for its matches first, so a write
+		// called after this method can run before the relationships that pattern matches are removed.
+		const removals = relationships.map(async relationship => {
+			if (!relationship.includes('*')) return this.removeExactRelationship(relationship);
 			const keys = (await this.scanKeys(`${RELATIONSHIP_PREFIX}${relationship}`, 'hash')).filter(
 				key => key !== this.relationshipOwnersKey,
 			);
-			for (const key of keys) await this.removeExactRelationship(key.slice(this.relationshipPrefix.length));
-		}
+			const results = await Promise.allSettled(
+				keys.map(key => this.removeExactRelationship(key.slice(this.relationshipPrefix.length))),
+			);
+			const failure = results.find(result => result.status === 'rejected');
+			if (failure) throw failure.reason;
+		});
+		const results = await Promise.allSettled(removals);
+		const failure = results.find(result => result.status === 'rejected');
+		if (failure) throw failure.reason;
 	}
 
 	protected async migrateEntry(logicalKey: string, relationship: AdapterRelationship) {

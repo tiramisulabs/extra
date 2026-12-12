@@ -161,7 +161,7 @@ describe('ExpirableRedisAdapter', () => {
 		assert.equal(relationshipExpiry, valueExpiry);
 		assert.equal(ownerExpiry, valueExpiry);
 
-		// Reads and failed reads/patches do not refresh TTL
+		// Reads and failed reads do not refresh TTL
 		await aligned.adapter.set(...userEntry('read'));
 		// Age the key below its 5s policy so a refresh on read would move the deadline forward.
 		await sharedClient.pExpire(`${aligned.namespace}:user.read`, 2_000);
@@ -170,7 +170,6 @@ describe('ExpirableRedisAdapter', () => {
 		assert.equal(await sharedClient.pExpireTime(`${aligned.namespace}:user.read`), initialDeadline);
 		await sharedClient.hSet(`${aligned.namespace}:user.read`, { O_corrupt: '{' });
 		await expect(aligned.adapter.get('user.read')).rejects.toThrow();
-		await expect(aligned.adapter.patch(...userEntry('read', { name: 'new' }))).rejects.toThrow();
 		assert.equal(await sharedClient.pExpireTime(`${aligned.namespace}:user.read`), initialDeadline);
 
 		await expect(
@@ -252,22 +251,14 @@ describe('ExpirableRedisAdapter', () => {
 		assert.equal(await sharedClient.pExpireTime(`${namespace}:user.deadline`), valueDeadline);
 	});
 
-	test('bulk patches skip undecodable entries and bulk writes publish only confirmed entries locally', async () => {
+	test('bulk patches publish their results locally and bulk writes publish only confirmed entries', async () => {
 		const { adapter, namespace } = await createAdapter({ default: { ondemand: true } });
-		await adapter.bulkSet([userEntry('corrupt'), userEntry('valid'), userEntry('replaced')]);
-		await sharedClient.hSet(`${namespace}:user.corrupt`, { O_corrupt: '{' });
-		await sharedClient.hSet(`${namespace}:user.replaced`, { O_corrupt: '{' });
+		await adapter.bulkSet([userEntry('valid'), userEntry('replaced')]);
 
-		const error = await adapter
-			.bulkPatch([
-				userEntry('corrupt', { patched: true }),
-				['user.replaced', [{ id: 'replacement' }], ['user', 'replaced']],
-				userEntry('valid', { patched: true }),
-			])
-			.catch(reason => reason);
-		expect(error).toBeInstanceOf(AggregateError);
-		expect((error as AggregateError).errors).toHaveLength(1);
-		assert.equal(await sharedClient.hGet(`${namespace}:user.corrupt`, 'B_patched'), null);
+		await adapter.bulkPatch([
+			['user.replaced', [{ id: 'replacement' }], ['user', 'replaced']],
+			userEntry('valid', { patched: true }),
+		]);
 		assert.deepEqual(await adapter.get('user.valid'), { id: 'valid', patched: true });
 		assert.deepEqual(await adapter.get('user.replaced'), [{ id: 'replacement' }]);
 		const reader = new RedisAdapter({ client: sharedClient, namespace });

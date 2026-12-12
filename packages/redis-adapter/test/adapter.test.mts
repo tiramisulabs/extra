@@ -114,7 +114,7 @@ describe('RedisAdapter', () => {
 		assert.deepEqual(await adapter.get('user.patch-one'), { id: 'patch-one' });
 	});
 
-	test('bulk writes settle chunks sequentially, aggregate failures, and recover after scriptFlush', async () => {
+	test('bulk writes send every chunk in order before the first settles, aggregate failures, and recover after scriptFlush', async () => {
 		const invalidRelationships = ['bulk.invalid-first', 'bulk.invalid-second'];
 		for (const relationship of invalidRelationships) {
 			await adapter.client.set(`${namespace}:relationships:${relationship}`, 'wrong type');
@@ -130,51 +130,46 @@ describe('RedisAdapter', () => {
 		});
 		const originalEvalSha = adapter.client.evalSha.bind(adapter.client);
 		const mutableClient = adapter.client as unknown as { evalSha: typeof adapter.client.evalSha };
-		const { promise: firstChunkReady, resolve: markFirstChunkReady } = Promise.withResolvers<void>();
 		const { promise: firstChunkGate, resolve: releaseFirstChunk } = Promise.withResolvers<void>();
-		const firstValueKey = `${namespace}:bulk.best-effort-0`;
-		const secondValueKey = `${namespace}:bulk.best-effort-100`;
-		let activeChunks = 0;
-		let bulkCalls = 0;
-		let maxActiveChunks = 0;
-		let activeWhenLaterChunkStarted: number | undefined;
+		const chunkStarts = [0, 100, 200];
+		const sentChunks: number[] = [];
+		let firstChunkSettled = false;
 		mutableClient.evalSha = (async (...args: Parameters<typeof adapter.client.evalSha>) => {
 			const keys = args[1]?.keys ?? [];
-			const isFirstChunk = keys.includes(firstValueKey);
-			const isLaterChunk = keys.includes(secondValueKey);
-			if (!isFirstChunk && !isLaterChunk && !keys.includes(`${namespace}:bulk.best-effort-200`)) {
-				return originalEvalSha(...args);
-			}
-			if (isLaterChunk && activeWhenLaterChunkStarted === undefined) activeWhenLaterChunkStarted = activeChunks;
-			activeChunks++;
-			bulkCalls++;
-			maxActiveChunks = Math.max(maxActiveChunks, activeChunks);
-			if (isFirstChunk) markFirstChunkReady();
+			const chunk = chunkStarts.find(start => keys.includes(`${namespace}:bulk.best-effort-${start}`));
+			const reply = originalEvalSha(...args);
+			if (chunk === undefined) return reply;
+			sentChunks.push(chunk);
+			if (chunk !== 0) return reply;
+			// The first chunk is already sent; only its reply is held back.
+			reply.catch(() => undefined);
+			await firstChunkGate;
 			try {
-				if (isFirstChunk) await firstChunkGate;
-				return await originalEvalSha(...args);
+				return await reply;
 			} finally {
-				activeChunks--;
+				firstChunkSettled = true;
 			}
 		}) as typeof adapter.client.evalSha;
 		let operation: Promise<void> | undefined;
 
 		try {
 			operation = adapter.bulkSet(entries);
-			await firstChunkReady;
-			assert.equal(bulkCalls, 1);
-			assert.equal(maxActiveChunks, 1);
+			assert.deepEqual(sentChunks, chunkStarts);
+			// Later chunks commit while the first reply is still pending.
+			await adapter.client.ping();
+			assert.equal(firstChunkSettled, false);
+			assert.deepEqual(await adapter.get('bulk.best-effort-201'), { id: 'best-effort-201' });
 			releaseFirstChunk();
 
 			const error = await operation.catch(reason => reason);
 			expect(error).toBeInstanceOf(AggregateError);
 			expect(error).toHaveProperty('message', 'RedisAdapter bulk operation failed for 3 entries');
 			expect((error as AggregateError).errors).toHaveLength(3);
-			assert.equal(activeWhenLaterChunkStarted, 0);
-			assert.equal(maxActiveChunks, 1);
-			assert.equal(bulkCalls, 3);
+			assert.equal(firstChunkSettled, true);
+			assert.deepEqual(sentChunks, chunkStarts);
 			assert.equal(await adapter.get('bulk.best-effort-1'), undefined);
 			assert.equal(await adapter.get('bulk.best-effort-101'), undefined);
+			assert.deepEqual(await adapter.get('bulk.best-effort-0'), { id: 'best-effort-0' });
 			assert.deepEqual(await adapter.get('bulk.best-effort-201'), { id: 'best-effort-201' });
 			assert.equal(await adapter.contains('bulk.valid', 'best-effort-201'), true);
 		} finally {
