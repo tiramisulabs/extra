@@ -13,7 +13,7 @@ import {
 	type QueueRegistration,
 	queues,
 } from '../src';
-import { flushQueueEvents, waitForEvent } from './fake-bullmq';
+import { assertRejects, flushQueueEvents, waitForEvent } from './fake-bullmq';
 
 type MailJob = { job: 'send'; email: string } | { job: 'digest'; email: string; window: 'daily' | 'weekly' };
 
@@ -108,6 +108,30 @@ describe('memory queues', () => {
 		assert.equal(queue.getJob('welcome-1'), undefined);
 		assert.ok(queue.getJob('three'));
 		await registry.close();
+	});
+
+	test('changeDelay reschedules only delayed jobs and 0 runs them right away', async () => {
+		const registry = createQueues({ driver: memory({ now: () => 1_000 }) });
+		const queue = registry.get('welcome');
+		try {
+			queue.process(job => `hello:${job.data.userId}`);
+			const job = queue.add({ userId: 'user-1' }, { delay: '1h' });
+			await job.changeDelay('2h');
+			assert.equal(job.runAt?.getTime(), 1_000 + 7_200_000);
+			assert.equal(job.status, 'delayed');
+			await assertRejects(() => job.changeDelay(2_147_483_648), /Memory queue delay cannot exceed/);
+
+			const completed = waitForEvent(queue, 'completed');
+			await job.changeDelay(0);
+			assert.equal((await completed).job, job);
+			await assertRejects(() => job.changeDelay(0), /Job ".+" is not delayed/);
+
+			queue.pause();
+			const waiting = queue.add({ userId: 'user-2' });
+			await assertRejects(() => waiting.changeDelay('1m'), /Job ".+" is not delayed/);
+		} finally {
+			await registry.close();
+		}
 	});
 
 	test('matches BullMQ priority ordering, honors autostart false, and stops pending work on close', async () => {

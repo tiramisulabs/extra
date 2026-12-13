@@ -118,6 +118,7 @@ export class MemoryQueue<TData = unknown, TResult = unknown>
 			new Date(now),
 			new Date(now + delay),
 			name,
+			(nextDelay): void => this.changeJobDelay(job, nextDelay),
 		);
 
 		this.idle = false;
@@ -196,6 +197,18 @@ export class MemoryQueue<TData = unknown, TResult = unknown>
 			this.failedJobs.get(id) ??
 			this.queue.find(entry => entry.job.id === id)?.job
 		);
+	}
+
+	private changeJobDelay(job: QueueJob<TData, TResult>, delay: number): void {
+		this.assertOpen();
+		const now = this.now();
+		if (!this.queue.some(entry => entry.job === job) || this.runAt(job) <= now) {
+			throw new RangeError(`Job "${job.id}" is not delayed.`);
+		}
+		job.runAt = new Date(now + validateMemoryDelay(delay));
+		job.status = delay > 0 ? 'delayed' : 'waiting';
+		job.updatedAt = new Date(now);
+		this.schedule();
 	}
 
 	private enqueue(job: QueueJob<TData, TResult>): void {

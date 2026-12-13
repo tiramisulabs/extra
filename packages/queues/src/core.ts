@@ -1,5 +1,5 @@
 import type { SeyfertPlugin, UsingClient } from 'seyfert';
-import type { DurationInput } from './helpers';
+import { type DurationInput, parseDuration } from './helpers';
 import type { QueuesRegistry } from './index';
 
 export { type DurationInput, InvalidDurationError } from './helpers';
@@ -267,6 +267,7 @@ export interface BullJobLike {
 	failedReason?: string;
 	discarded?: boolean;
 	getState?(): Awaitable<string>;
+	changeDelay?(delay: number): Awaitable<void>;
 }
 
 export type QueueConstructor<T = object> = new (...args: unknown[]) => T;
@@ -288,10 +289,17 @@ export class QueueJob<TData, TResult = unknown, TName extends string = string> {
 		readonly createdAt: Date,
 		runAt: Date | undefined,
 		readonly name: TName,
+		private readonly reschedule?: (delay: number) => Awaitable<void>,
 	) {
 		this.runAt = runAt;
 		this.updatedAt = createdAt;
 		this.status = runAt && runAt.getTime() > createdAt.getTime() ? 'delayed' : 'waiting';
+	}
+
+	/** Reschedules a delayed job to run `delay` from now; `0` makes it runnable immediately. */
+	async changeDelay(delay: DurationInput): Promise<void> {
+		if (!this.reschedule) throw new Error(`Job "${this.id}" is not attached to a queue.`);
+		await this.reschedule(parseDuration(delay));
 	}
 
 	snapshot(): QueueJobSnapshot<TData, TResult> {

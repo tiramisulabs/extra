@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { assert, describe, test } from 'vitest';
 import { createQueues, persistent } from '../src';
+import { assertRejects } from './fake-bullmq';
 
 const redisPort = process.env.SLIPHER_REDIS_PORT ?? (process.env.CI ? '6379' : undefined);
 
@@ -107,6 +108,48 @@ describe.runIf(redisPort)('BullMQ Redis integration', () => {
 			assert.isAtLeast(lookup.runAt.getTime() - attemptsStarted[0], retryDelay - epsilon);
 			assert.isAtLeast(attemptsStarted[1] - attemptsStarted[0], retryDelay - epsilon);
 			assert.isBelow(Math.abs(attemptsStarted[1] - lookup.runAt.getTime()), 200);
+		} finally {
+			await registry.close();
+		}
+	}, 10_000);
+});
+
+describe.runIf(redisPort)('BullMQ Redis changeDelay', () => {
+	test('runs a delayed job early and rejects jobs that are no longer delayed', async () => {
+		const registry = createQueues({
+			driver: persistent({
+				connection: {
+					host: '127.0.0.1',
+					maxRetriesPerRequest: null,
+					port: Number(redisPort),
+				},
+				prefix: `slipher-change-delay-test-${randomUUID()}`,
+			}),
+		});
+		const queue = registry.get<{ value: number }, number>(`slipher-change-delay-${randomUUID()}`);
+		queue.process(job => job.data.value * 2);
+
+		try {
+			await registry.setup({ initialized: true });
+			const job = await queue.add({ value: 21 }, { delay: '1h', id: randomUUID() });
+			const later = await queue.getJob(job.id);
+			assert.ok(later);
+			const before = Date.now();
+			await later.changeDelay('2h');
+			const rescheduled = await queue.getJob(job.id);
+			assert.equal(rescheduled?.status, 'delayed');
+			assert.isAtLeast(rescheduled?.runAt?.getTime() ?? 0, before + 7_200_000);
+
+			const completed = new Promise<number>(resolve => queue.once('completed', event => resolve(event.result)));
+			await job.changeDelay(0);
+			const result = await Promise.race([
+				completed,
+				delay(5_000).then(() => {
+					throw new Error('Timed out waiting for the promoted job.');
+				}),
+			]);
+			assert.equal(result, 42);
+			await assertRejects(() => job.changeDelay(0), /delayed/);
 		} finally {
 			await registry.close();
 		}

@@ -76,6 +76,7 @@ export function createFakeBullMQ(
 
 export class FakeBullQueue {
 	readonly adds: { name: string; data: unknown; options: unknown }[] = [];
+	readonly delayChanges: { id: string; delay: number }[] = [];
 	readonly countTypes: string[][] = [];
 	readonly delayedScores = new Map<string, number>();
 	readonly client = Promise.resolve({
@@ -96,7 +97,17 @@ export class FakeBullQueue {
 	async add(name: string, data: unknown, options: unknown) {
 		this.adds.push({ name, data, options });
 		const record = options as { delay?: number; jobId?: string };
-		return { delay: record.delay ?? 0, id: record.jobId ?? `${name}:1`, name, data, opts: options };
+		const id = record.jobId ?? `${name}:1`;
+		return {
+			delay: record.delay ?? 0,
+			id,
+			name,
+			data,
+			opts: options,
+			changeDelay: async (delay: number) => {
+				this.delayChanges.push({ id, delay });
+			},
+		};
 	}
 
 	async getJob(_id: string): Promise<BullJobLike | undefined> {
