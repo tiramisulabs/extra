@@ -272,6 +272,9 @@ export interface BullJobLike {
 
 export type QueueConstructor<T = object> = new (...args: unknown[]) => T;
 
+// Kept off the instance so structuredClone(job) does not hit a function property.
+const jobReschedulers = new WeakMap<object, (delay: number) => Awaitable<void>>();
+
 export class QueueJob<TData, TResult = unknown, TName extends string = string> {
 	status: JobStatus;
 	attemptsMade = 0;
@@ -289,8 +292,9 @@ export class QueueJob<TData, TResult = unknown, TName extends string = string> {
 		readonly createdAt: Date,
 		runAt: Date | undefined,
 		readonly name: TName,
-		private readonly reschedule?: (delay: number) => Awaitable<void>,
+		reschedule?: (delay: number) => Awaitable<void>,
 	) {
+		if (reschedule) jobReschedulers.set(this, reschedule);
 		this.runAt = runAt;
 		this.updatedAt = createdAt;
 		this.status = runAt && runAt.getTime() > createdAt.getTime() ? 'delayed' : 'waiting';
@@ -298,8 +302,9 @@ export class QueueJob<TData, TResult = unknown, TName extends string = string> {
 
 	/** Reschedules a delayed job to run `delay` from now; `0` makes it runnable immediately. */
 	async changeDelay(delay: DurationInput): Promise<void> {
-		if (!this.reschedule) throw new Error(`Job "${this.id}" is not attached to a queue.`);
-		await this.reschedule(parseDuration(delay));
+		const reschedule = jobReschedulers.get(this);
+		if (!reschedule) throw new Error(`Job "${this.id}" is not attached to a queue.`);
+		await reschedule(parseDuration(delay));
 	}
 
 	snapshot(): QueueJobSnapshot<TData, TResult> {

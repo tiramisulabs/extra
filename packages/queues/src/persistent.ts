@@ -390,6 +390,7 @@ export class PersistentQueue<TData = unknown, TResult = unknown>
 		delay: number,
 	): Promise<void> {
 		if (!bullJob.changeDelay) throw new Error(`BullMQ job "${job.id}" does not support changeDelay().`);
+		await this.ensureReady();
 		const changedAt = Date.now();
 		await bullJob.changeDelay(delay);
 		job.runAt = new Date(changedAt + delay);

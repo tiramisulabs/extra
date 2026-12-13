@@ -129,6 +129,13 @@ describe('memory queues', () => {
 			queue.pause();
 			const waiting = queue.add({ userId: 'user-2' });
 			await assertRejects(() => waiting.changeDelay('1m'), /Job ".+" is not delayed/);
+			// Like BullMQ, a due job stays delayed until a worker promotes it.
+			const due = queue.add({ userId: 'user-3' }, { delay: '1m' });
+			await due.changeDelay(0);
+			await due.changeDelay('1m');
+			assert.equal(due.status, 'delayed');
+			assert.equal(due.runAt?.getTime(), 1_000 + 60_000);
+			assert.doesNotThrow(() => structuredClone(due));
 		} finally {
 			await registry.close();
 		}

@@ -333,9 +333,15 @@ describe('persistent queues', () => {
 			const job = await queue.add({ value: 1 }, { delay: '1h', id: 'reminder-1' });
 			const before = Date.now();
 			await job.changeDelay('5s');
+			const after = Date.now();
 			assert.deepEqual(fake.queues[0].delayChanges, [{ id: 'reminder-1', delay: 5_000 }]);
 			assert.equal(job.status, 'delayed');
 			assert.isAtLeast(job.runAt?.getTime() ?? 0, before + 5_000);
+			assert.isAtMost(job.runAt?.getTime() ?? Infinity, after + 5_000);
+
+			await registry.close();
+			await assertRejects(() => job.changeDelay(0), /closed/);
+			assert.equal(fake.queues[0].delayChanges.length, 1);
 		} finally {
 			await registry.close();
 		}

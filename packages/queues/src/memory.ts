@@ -201,12 +201,11 @@ export class MemoryQueue<TData = unknown, TResult = unknown>
 
 	private changeJobDelay(job: QueueJob<TData, TResult>, delay: number): void {
 		this.assertOpen();
-		const now = this.now();
-		if (!this.queue.some(entry => entry.job === job) || this.runAt(job) <= now) {
+		if (job.status !== 'delayed' || !this.queue.some(entry => entry.job === job)) {
 			throw new RangeError(`Job "${job.id}" is not delayed.`);
 		}
+		const now = this.now();
 		job.runAt = new Date(now + validateMemoryDelay(delay));
-		job.status = delay > 0 ? 'delayed' : 'waiting';
 		job.updatedAt = new Date(now);
 		this.schedule();
 	}
