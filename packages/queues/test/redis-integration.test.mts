@@ -113,6 +113,49 @@ describe.runIf(redisPort)('BullMQ Redis integration', () => {
 	}, 10_000);
 });
 
+describe.runIf(redisPort)('BullMQ Redis unserializable results', () => {
+	test('fails the job once with a clear error instead of a worker error', async () => {
+		const workerErrors: string[] = [];
+		const registry = createQueues({
+			driver: persistent({
+				connection: {
+					host: '127.0.0.1',
+					maxRetriesPerRequest: null,
+					port: Number(redisPort),
+				},
+				prefix: `slipher-unserializable-test-${randomUUID()}`,
+			}),
+			queueDefaults: { reportListenerError: event => workerErrors.push(event) },
+		});
+		const queue = registry.get<{ value: number }, unknown>(`slipher-unserializable-${randomUUID()}`, { attempts: 3 });
+		let runs = 0;
+		queue.process(() => {
+			runs++;
+			const client: { rest: { client?: unknown } } = { rest: {} };
+			client.rest.client = client;
+			return { client };
+		});
+
+		try {
+			await registry.setup({ initialized: true });
+			const failed = new Promise<unknown>(resolve => queue.once('failed', event => resolve(event.error)));
+			const job = await queue.add({ value: 1 }, { id: randomUUID() });
+			const error = await Promise.race([
+				failed,
+				delay(5_000).then(() => {
+					throw new Error('Timed out waiting for the job to fail.');
+				}),
+			]);
+			assert.match(String((error as Error).message), /cannot be stored as JSON/);
+			assert.equal((await queue.getJob(job.id))?.status, 'failed');
+			assert.equal(runs, 1);
+			assert.deepEqual(workerErrors, []);
+		} finally {
+			await registry.close();
+		}
+	}, 10_000);
+});
+
 function delay(milliseconds: number): Promise<void> {
 	return new Promise(resolve => setTimeout(resolve, milliseconds));
 }

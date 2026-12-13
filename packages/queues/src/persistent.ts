@@ -342,7 +342,19 @@ export class PersistentQueue<TData = unknown, TResult = unknown>
 		const job = this.fromBullJob(bullJob);
 		job.status = 'active';
 		job.error = undefined;
-		return this.processor(job);
+		const result = await this.processor(job);
+		try {
+			JSON.stringify(result);
+		} catch (cause) {
+			// BullMQ serializes the result after the processor returns; its failure there only surfaces as a worker error.
+			const error = new Error(
+				`Queue "${this.name}" job "${job.id}" returned a value that cannot be stored as JSON: ${cause instanceof Error ? cause.message : String(cause)}. The persistent driver saves processor results in Redis; return plain data instead of Seyfert structures or the client.`,
+				{ cause },
+			);
+			error.name = 'UnrecoverableError';
+			throw error;
+		}
+		return result;
 	}
 
 	private fromBullJob(

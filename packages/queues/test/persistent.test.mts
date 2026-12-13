@@ -324,6 +324,31 @@ describe('persistent queues', () => {
 		await registry.close();
 	});
 
+	test('fails without retrying when a processor result cannot be stored as JSON', async () => {
+		const fake = createFakeBullMQ();
+		const registry = createQueues({ driver: persistent({ bullmq: fake.module }) });
+		const queue = registry.get<unknown, unknown>('replies', { attempts: 3 });
+		queue.process(() => {
+			const client: { rest: { client?: unknown } } = { rest: {} };
+			client.rest.client = client;
+			return { client };
+		});
+		await registry.setup({ initialized: true });
+		try {
+			let thrown: unknown;
+			try {
+				await fake.workers[0].processor({ data: {}, id: 'reply-1', name: 'default' });
+			} catch (error) {
+				thrown = error;
+			}
+			assert.instanceOf(thrown, Error);
+			assert.equal(thrown.name, 'UnrecoverableError');
+			assert.match(thrown.message, /Queue "replies" job "reply-1" returned a value that cannot be stored as JSON/);
+		} finally {
+			await registry.close();
+		}
+	});
+
 	test('does not infer completion from BullMQ returnvalue null', async () => {
 		const fake = createFakeBullMQ();
 		const registry = createQueues({ driver: persistent({ bullmq: fake.module }) });
