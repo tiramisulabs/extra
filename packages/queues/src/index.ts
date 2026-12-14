@@ -250,6 +250,13 @@ export function createQueues<TClient extends QueuesClientLike | undefined = Queu
 	return new QueuesRegistry<TClient>(options);
 }
 
+/**
+ * Captures processor classes before TypeScript contextually checks their methods. A processor may name UsingClient in its
+ * handler, and resolving that type while the registered plugin tuple is still being inferred would make the tuple depend on itself.
+ */
+export function queues<const TProcessors extends readonly QueueConstructor[]>(
+	options: Omit<QueuesPluginOptions, 'processors'> & { processors?: TProcessors },
+): QueuesPlugin;
 export function queues(options: QueuesPluginOptions): QueuesPlugin {
 	// Processor classes resolve while the plugin graph is built, but attaching them here would let the memory driver consume
 	// jobs before Seyfert provides its client. The lifecycle registry delays only that attachment until setup binds the client.
