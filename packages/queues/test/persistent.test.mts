@@ -324,6 +324,29 @@ describe('persistent queues', () => {
 		await registry.close();
 	});
 
+	test('changeDelay delegates to the BullMQ job and moves runAt', async () => {
+		const fake = createFakeBullMQ();
+		const registry = createQueues({ driver: persistent({ bullmq: fake.module }) });
+		await registry.setup({ initialized: true });
+		const queue = registry.get<{ value: number }>('reminders');
+		try {
+			const job = await queue.add({ value: 1 }, { delay: '1h', id: 'reminder-1' });
+			const before = Date.now();
+			await job.changeDelay('5s');
+			const after = Date.now();
+			assert.deepEqual(fake.queues[0].delayChanges, [{ id: 'reminder-1', delay: 5_000 }]);
+			assert.equal(job.status, 'delayed');
+			assert.isAtLeast(job.runAt?.getTime() ?? 0, before + 5_000);
+			assert.isAtMost(job.runAt?.getTime() ?? Infinity, after + 5_000);
+
+			await registry.close();
+			await assertRejects(() => job.changeDelay(0), /closed/);
+			assert.equal(fake.queues[0].delayChanges.length, 1);
+		} finally {
+			await registry.close();
+		}
+	});
+
 	test('does not infer completion from BullMQ returnvalue null', async () => {
 		const fake = createFakeBullMQ();
 		const registry = createQueues({ driver: persistent({ bullmq: fake.module }) });

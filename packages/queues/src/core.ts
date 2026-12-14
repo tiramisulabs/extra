@@ -1,5 +1,5 @@
 import type { SeyfertPlugin, UsingClient } from 'seyfert';
-import type { DurationInput } from './helpers';
+import { type DurationInput, parseDuration } from './helpers';
 import type { QueuesRegistry } from './index';
 
 export { type DurationInput, InvalidDurationError } from './helpers';
@@ -267,9 +267,13 @@ export interface BullJobLike {
 	failedReason?: string;
 	discarded?: boolean;
 	getState?(): Awaitable<string>;
+	changeDelay?(delay: number): Awaitable<void>;
 }
 
 export type QueueConstructor<T = object> = new (...args: unknown[]) => T;
+
+// Kept off the instance so structuredClone(job) does not hit a function property.
+const jobReschedulers = new WeakMap<object, (delay: number) => Awaitable<void>>();
 
 export class QueueJob<TData, TResult = unknown, TName extends string = string> {
 	status: JobStatus;
@@ -288,10 +292,19 @@ export class QueueJob<TData, TResult = unknown, TName extends string = string> {
 		readonly createdAt: Date,
 		runAt: Date | undefined,
 		readonly name: TName,
+		reschedule?: (delay: number) => Awaitable<void>,
 	) {
+		if (reschedule) jobReschedulers.set(this, reschedule);
 		this.runAt = runAt;
 		this.updatedAt = createdAt;
 		this.status = runAt && runAt.getTime() > createdAt.getTime() ? 'delayed' : 'waiting';
+	}
+
+	/** Reschedules a delayed job to run `delay` from now; `0` makes it runnable immediately. */
+	async changeDelay(delay: DurationInput): Promise<void> {
+		const reschedule = jobReschedulers.get(this);
+		if (!reschedule) throw new Error(`Job "${this.id}" is not attached to a queue.`);
+		await reschedule(parseDuration(delay));
 	}
 
 	snapshot(): QueueJobSnapshot<TData, TResult> {

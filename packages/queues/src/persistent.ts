@@ -365,6 +365,7 @@ export class PersistentQueue<TData = unknown, TResult = unknown>
 			createdAt,
 			runAt,
 			name,
+			(delay): Promise<void> => this.changeBullJobDelay(bullJob, job, delay),
 		);
 		job.attemptsMade = bullJob.attemptsMade ?? 0;
 		job.updatedAt = new Date(bullJob.finishedOn ?? bullJob.processedOn ?? bullJob.timestamp ?? Date.now());
@@ -381,6 +382,20 @@ export class PersistentQueue<TData = unknown, TResult = unknown>
 			job.status = 'active';
 		}
 		return job;
+	}
+
+	private async changeBullJobDelay(
+		bullJob: BullJobLike,
+		job: QueueJob<TData, TResult, string>,
+		delay: number,
+	): Promise<void> {
+		if (!bullJob.changeDelay) throw new Error(`BullMQ job "${job.id}" does not support changeDelay().`);
+		await this.ensureReady();
+		const changedAt = Date.now();
+		await bullJob.changeDelay(delay);
+		job.runAt = new Date(changedAt + delay);
+		job.status = 'delayed';
+		job.updatedAt = new Date(changedAt);
 	}
 
 	private addedRunAt(bullJob: BullJobLike, options: JobOptions<TData, TResult>): Date {
