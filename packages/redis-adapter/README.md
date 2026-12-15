@@ -41,13 +41,18 @@ removal operations. Lua scripts update those pieces in a single isolated Redis o
   same physical key is outside the adapter contract; the adapter neither migrates the previous membership nor adds a
   rejection policy for that unsupported input;
 - `remove`, `removeToRelationship`, and `removeRelationship` delete values and memberships as one logical operation;
-- `bulkRemove` removes each entry atomically, attempts every chunk, and collects failures in an `AggregateError` after
-  all submitted removals settle. Successful removals remain committed; the bulk itself is neither atomic nor ordered;
-- encoding and supported Redis type checks complete before the first mutation;
+- `bulkRemove` removes each entry atomically, attempts every entry, and collects failures in an `AggregateError` after
+  all submitted removals settle. Successful removals remain committed; the bulk itself is not atomic;
+- writes and removals apply in call order. Each call sends all of its scripts, including every bulk chunk, before it
+  waits for a reply, and the client's connection runs them in that order. A call made after another therefore never
+  lands before any part of it. A wildcard `removeRelationship` and `flush` are the exceptions: they scan for matching
+  keys before removing them, so a write made after either can land first and then be removed;
+- encoding and supported Redis type checks complete before the first mutation. A patch merges fields without decoding
+  the stored record, so a stored field that cannot be decoded keeps failing reads until a write replaces it;
 - `set` replaces the stored value, while object `patch` merges fields and array `patch` replaces the array;
 - `bulkSet` and `bulkPatch` encode their complete input before sending writes, then submit bounded Lua scripts of at most
   100 entries. Each script preflights its entries, commits the valid subset, and reports one result per entry in a single
-  round trip. The batch is not atomic or ordered. The adapter attempts every chunk, accumulates per-entry failures, and
+  round trip. The batch is not atomic. The adapter attempts every chunk, accumulates per-entry failures, and
   rejects with an `AggregateError` only after all chunks settle. Any subset may therefore be committed, but no writes
   remain active after the caller observes failure. An encoding failure still rejects before the first write because
   complete-batch encoding is the bulk-write preflight.
@@ -72,6 +77,10 @@ Lua is a deliberate choice rather than an incidental implementation detail:
 | Lua via `EVALSHA` | Gives one isolated operation and needs no deployment state beyond Redis' script cache. |
 
 The adapter loads scripts during `start()` and normally uses `EVALSHA`; it retries once with `EVAL` after `NOSCRIPT`.
+The first `NOSCRIPT` after a script flush or failover also reloads every script, and scripts called after it wait until
+every earlier reply is handled, so each retry keeps its place in call order. One gap remains when several processes
+share Redis: if another process reloads a script while two of this adapter's calls are in flight, the later call can
+succeed before the earlier call's retry.
 The Redis server clock selects expiring writes' absolute deadline, avoiding application-host clock skew.
 
 `message` values illustrate why the relationship is explicit: a value can be stored under `message.<message id>` while
@@ -142,8 +151,8 @@ Resource overrides inherit every omitted value from `default`.
 | `native` | Disables the adapter-local cache for that resource. Use this when the supplied node-redis client already has RESP3 `clientSideCache` configured. This option does not enable node-redis caching itself. |
 
 The value hash, relationship field, and reverse-lookup field receive the same absolute expiry in the atomic script.
-Ordinary reads do not renew TTL. A successful write applies the configured policy; a failed encode, decode, or Redis
-preflight does not refresh TTL. The adapter-local cache uses Redis' remaining `PTTL`, so it never intentionally outlives
+Ordinary reads do not renew TTL. A successful write applies the configured policy; a failed encode or Redis preflight
+does not refresh TTL. The adapter-local cache uses Redis' remaining `PTTL`, so it never intentionally outlives
 the Redis key. It is process-local and does not receive cross-process invalidations. For data changed by multiple
 processes, prefer node-redis client-side caching with RESP3 or keep `ondemand` disabled.
 
