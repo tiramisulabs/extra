@@ -7,10 +7,12 @@ import {
 	type ComponentContext,
 	Declare,
 	Label,
+	MenuActionItem,
 	MessageFlags,
 	Modal,
 	ModalCommand,
 	type ModalContext,
+	OverflowMenu,
 	StringSelectMenu,
 	type StringSelectMenuInteraction,
 	StringSelectOption,
@@ -492,12 +494,6 @@ describe('component flows', () => {
 	});
 });
 
-// The pinned Seyfert devDependency predates Menu Action Items: it routes component_type 26 to no interaction class and
-// has no 'MenuActionItem' component command type. Source lookup and refusals are the mock's own and run everywhere;
-// the dispatches that need Seyfert to route the click run only against a Seyfert that knows the type.
-const seyfertRoutesMenuItems = 'MenuActionItem' in ComponentType;
-const MENU_ACTION_ITEM = 'MenuActionItem' as string as ComponentCommand['componentType'];
-
 const menuItem = (customId: string, extra: Record<string, unknown> = {}) => ({
 	type: 26,
 	custom_id: customId,
@@ -556,9 +552,9 @@ function nestedMenuMessage() {
 }
 
 class KickItem extends ComponentCommand {
-	componentType = MENU_ACTION_ITEM;
+	componentType = 'MenuActionItem' as const;
 	customId = 'kick';
-	async run(ctx: ComponentContext) {
+	async run(ctx: ComponentContext<'MenuActionItem'>) {
 		await ctx.write({ content: `kick:${ctx.interaction.componentType}:${ctx.interaction.user.id}` });
 	}
 }
@@ -595,38 +591,35 @@ describe('menu action items', () => {
 		);
 	});
 
-	test.skipIf(!seyfertRoutesMenuItems)(
-		'a MenuActionItem component command receives nested clicks from the bot, actors, dispatchers and synthetic sources',
-		async () => {
-			const { world, guild, actor, channel } = seedGuildFixture('menu-click');
-			world.registerMessage(channel.id, nestedMenuMessage());
-			await using bot = await createMockBot({ components: [KickItem], world });
-			const source = 'menu-message';
-			// 26 is ComponentType.MenuActionItem, which the pinned Seyfert's types do not declare.
-			const expected = `kick:26:${actor.user.id}`;
+	test('a MenuActionItem component command receives nested clicks from the bot, actors, dispatchers and synthetic sources', async () => {
+		const { world, guild, actor, channel } = seedGuildFixture('menu-click');
+		world.registerMessage(channel.id, nestedMenuMessage());
+		await using bot = await createMockBot({ components: [KickItem], world });
+		const source = 'menu-message';
+		const expected = `kick:${ComponentType.MenuActionItem}:${actor.user.id}`;
 
-			expect((await bot.clickMenuItem('kick', { source, guildId: guild.id, channel, user: actor.user })).content).toBe(
-				expected,
-			);
-			const stateful = bot.actor({ member: actor, guildId: guild.id, channel });
-			expect((await stateful.clickMenuItem('kick', { source })).content).toBe(expected);
-			const raw = bot.actor({ member: actor, guildId: guild.id, channel, session: false });
-			const flow = raw.clickMenuItem('kick', { source });
-			expect(flow).toBeInstanceOf(Dispatch);
-			expect((await flow).content).toBe(expected);
-			const panelist = bot.actor({ member: actor, guildId: guild.id, channel, allowSyntheticSource: true });
-			expect((await panelist.clickMenuItem('kick')).content).toBe(expected);
-		},
-	);
+		expect((await bot.clickMenuItem('kick', { source, guildId: guild.id, channel, user: actor.user })).content).toBe(
+			expected,
+		);
+		const stateful = bot.actor({ member: actor, guildId: guild.id, channel });
+		expect((await stateful.clickMenuItem('kick', { source })).content).toBe(expected);
+		const raw = bot.actor({ member: actor, guildId: guild.id, channel, session: false });
+		const flow = raw.clickMenuItem('kick', { source });
+		expect(flow).toBeInstanceOf(Dispatch);
+		expect((await flow).content).toBe(expected);
+		const panelist = bot.actor({ member: actor, guildId: guild.id, channel, allowSyntheticSource: true });
+		expect((await panelist.clickMenuItem('kick')).content).toBe(expected);
+	});
 
-	test.skipIf(!seyfertRoutesMenuItems)('a collector on the reply receives a source-less menu item click', async () => {
+	test('a collector on the reply receives a source-less menu item click', async () => {
 		const picked: string[] = [];
 		@Declare({ name: 'moderate', description: 'Posts an overflow menu' })
 		class ModerateCommand extends Command {
 			async run(ctx: CommandContext) {
-				const row = { type: 1, components: [{ type: 25, groups: [{ components: [menuItem('warn')] }] }] };
-				// The pinned Seyfert's write() types do not list Overflow Menus yet.
-				await ctx.write({ flags: MessageFlags.IsComponentsV2, components: [row] as never });
+				const row = new ActionRow<OverflowMenu>().setComponents([
+					new OverflowMenu().addItems(new MenuActionItem().setCustomId('warn').setLabel('warn')),
+				]);
+				await ctx.write({ flags: MessageFlags.IsComponentsV2, components: [row] });
 				const message = await ctx.fetchResponse();
 				message.createComponentCollector().run('warn', async interaction => {
 					picked.push(interaction.customId);

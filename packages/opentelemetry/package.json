@@ -41,7 +41,7 @@
 		"@opentelemetry/sdk-trace-base": "^2.0.0",
 		"@slipher/testing": "workspace:*",
 		"@types/node": "^26.0.1",
-		"seyfert": "6.0.0",
+		"seyfert": "6.2.0",
 		"typescript": "7.1.0-beta"
 	},
 	"peerDependencies": {
