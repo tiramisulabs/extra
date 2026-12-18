@@ -52,9 +52,11 @@ import {
 	chatInputInteraction,
 	type EntryPointInteractionOptions,
 	entryPointInteraction,
+	type MenuActionItemInteractionOptions,
 	type MessageCommandInteractionOptions,
 	type ModalFields,
 	type ModalSubmitInteractionOptions,
+	menuActionItemInteraction,
 	messageCommandInteraction,
 	modalSubmitInteraction,
 	type SelectMenuInteractionOptions,
@@ -64,6 +66,7 @@ import {
 } from './interactions';
 import { isEphemeral } from './message-flags';
 import { MockBotDispatchCore } from './mock-bot-dispatch';
+import type { ComponentVerb } from './mock-bot-surface';
 import type { ModalOpenerSource } from './observation';
 import { CommandOptionType, prepareAutocompleteOptions, prepareChatInputOptions } from './option-validation';
 import {
@@ -243,7 +246,8 @@ export class MockBot extends MockBotDispatchCore {
 			!componentCommandExecuted
 		) {
 			const customId = payload.data.custom_id ?? '(unknown)';
-			throw new TypeError(`clickButton/selectMenu: ${this.describeUnmatchedComponent('component', customId)}`);
+			const verb = payload.data.component_type === 26 ? 'clickMenuItem' : 'clickButton/selectMenu';
+			throw new TypeError(`${verb}: ${this.describeUnmatchedComponent('component', customId)}`);
 		}
 		if (
 			isModalPayload &&
@@ -760,37 +764,78 @@ export class MockBot extends MockBotDispatchCore {
 		customId: string,
 		options: Omit<ButtonInteractionOptions, 'customId' | 'message'> & ComponentSourceOptions = {},
 	): Dispatch<DispatchResult> {
+		return this.dispatchClick('clickButton', customId, options, buttonInteraction);
+	}
+
+	/**
+	 * Click a Default or Danger Menu Action Item (type 26) inside an Overflow Menu, wherever the source message nests
+	 * it: an action row, a section accessory, a container, or a collapsible item. Same source resolution and guards
+	 * as {@link clickButton}; Link items are refused because Discord sends no interaction for them.
+	 */
+	async clickMenuItem(
+		customId: string,
+		options: Omit<MenuActionItemInteractionOptions, 'customId' | 'message'> & ComponentSourceOptions = {},
+	): Promise<DispatchResult> {
+		return this.clickMenuItemInSession(customId, options);
+	}
+
+	private async clickMenuItemInSession(
+		customId: string,
+		options: Omit<MenuActionItemInteractionOptions, 'customId' | 'message'> & ComponentSourceOptions = {},
+		sessionKeyOverride?: string,
+	): Promise<DispatchResult> {
+		this.assertNoResetInProgress('stateful step');
+		return this.performComponentStep(
+			'clickMenuItem',
+			customId,
+			options,
+			sessionKeyOverride,
+			prepared => this.dispatchClickMenuItem(customId, prepared),
+			prepared => this.dispatchClickMenuItem(customId, { ...prepared, allowSyntheticSource: true }),
+		);
+	}
+
+	protected dispatchClickMenuItem(
+		customId: string,
+		options: Omit<MenuActionItemInteractionOptions, 'customId' | 'message'> & ComponentSourceOptions = {},
+	): Dispatch<DispatchResult> {
+		return this.dispatchClick('clickMenuItem', customId, options, menuActionItemInteraction);
+	}
+
+	/** Shared body of the click verbs: a component interaction that carries no values, only the clicked customId. */
+	private dispatchClick(
+		verb: Exclude<ComponentVerb, 'selectMenu'>,
+		customId: string,
+		options: Omit<ButtonInteractionOptions, 'customId' | 'message'> & ComponentSourceOptions,
+		build: (options: ButtonInteractionOptions) => ApiInteractionPayload,
+	): Dispatch<DispatchResult> {
 		const { source, allowSyntheticSource, ...rest } = options;
 		const opts: ButtonInteractionOptions = { ...rest, customId };
-		return this.dispatchVia('clickButton', opts, prepared => {
+		return this.dispatchVia(verb, opts, prepared => {
 			const message = this.sourceForSyntheticClaim(this.resolveMessageSource(source), customId, {
 				implicit: source === undefined,
 				allowSynthetic: allowSyntheticSource === true,
 			});
-			this.assertNoConcurrentImplicitComponentSource('clickButton', customId, source !== undefined);
+			this.assertNoConcurrentImplicitComponentSource(verb, customId, source !== undefined);
 			const synthetic = allowSyntheticSource === true && !message;
 			if (!message && !synthetic) {
 				throw new TypeError(
-					`clickButton: no source message resolved for "${customId}". Send the message first, pass source, ` +
+					`${verb}: no source message resolved for "${customId}". Send the message first, pass source, ` +
 						`or pass allowSyntheticSource: true for a ComponentCommand-only dispatch.`,
 				);
 			}
-			if (synthetic && !message) this.assertSyntheticComponentAllowed('clickButton', customId);
+			if (synthetic && !message) this.assertSyntheticComponentAllowed(verb, customId);
 			const hydrated = message?.id
-				? this.hydrateSourceMessage(
-						message,
-						{ verb: 'clickButton', customId },
-						prepared.user?.id ?? this.defaultUser.id,
-					)
+				? this.hydrateSourceMessage(message, { verb, customId }, prepared.user?.id ?? this.defaultUser.id)
 				: undefined;
 			let messageForInteraction: ApiMessage | undefined;
 			if (hydrated) {
-				this.requireComponentOnMessage('clickButton', customId, hydrated, options.allowTamperedInput);
+				this.requireComponentOnMessage(verb, customId, hydrated, options.allowTamperedInput);
 				messageForInteraction = hydrated;
 			}
-			if (!messageForInteraction && synthetic) this.assertSyntheticComponentAllowed('clickButton', customId);
+			if (!messageForInteraction && synthetic) this.assertSyntheticComponentAllowed(verb, customId);
 			const guildId = prepared.guildId === undefined ? hydrated?.guild_id : prepared.guildId;
-			return buttonInteraction({
+			return build({
 				...prepared,
 				...(guildId !== undefined ? { guildId } : {}),
 				...(messageForInteraction ? { message: messageForInteraction } : {}),
@@ -835,7 +880,7 @@ export class MockBot extends MockBotDispatchCore {
 	}
 
 	private async performComponentStep<O extends BaseInteractionOptions & ComponentSourceOptions>(
-		verb: 'clickButton' | 'selectMenu',
+		verb: ComponentVerb,
 		customId: string,
 		options: O,
 		sessionKeyOverride: string | undefined,
@@ -1212,6 +1257,7 @@ export class MockBot extends MockBotDispatchCore {
 				submitModal: (customId, fields = {}, options = {}) =>
 					this.dispatchSubmitModal(customId, fields, { ...inputBase, ...options }),
 				clickButton: (customId, options = {}) => this.dispatchClickButton(customId, { ...inputBase, ...options }),
+				clickMenuItem: (customId, options = {}) => this.dispatchClickMenuItem(customId, { ...inputBase, ...options }),
 				selectMenu: (customId, values, options = {}) =>
 					this.dispatchSelectMenu(customId, values, { ...inputBase, ...options }),
 				say: (content, options = {}) => this.say(content, { ...base, ...options }),
@@ -1248,6 +1294,8 @@ export class MockBot extends MockBotDispatchCore {
 				this.submitModalInSession(customId, fields, { ...inputBase, ...options }, sessionKey),
 			clickButton: (customId, options = {}) =>
 				this.clickButtonInSession(customId, { ...inputBase, ...options }, sessionKey),
+			clickMenuItem: (customId, options = {}) =>
+				this.clickMenuItemInSession(customId, { ...inputBase, ...options }, sessionKey),
 			selectMenu: (customId, values, options = {}) =>
 				this.selectMenuInSession(customId, values, { ...inputBase, ...options }, sessionKey),
 			say: (content, options = {}) => this.say(content, { ...base, ...options }),

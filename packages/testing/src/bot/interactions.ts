@@ -327,6 +327,7 @@ export interface ApiInteractionPayload {
 						| { type: 21; id?: number; custom_id: string; value: string | null }
 						| { type: 22; id?: number; custom_id: string; values: string[] }
 						| { type: 23; id?: number; custom_id: string; value: boolean }
+						| { type: 28; id?: number; custom_id: string; value: number | null }
 						| { type: 19; id?: number; custom_id: string; values: string[] }
 						| { type: 3 | 5 | 6 | 7 | 8; id?: number; custom_id: string; values: string[] };
 			  }
@@ -536,6 +537,32 @@ export function buttonInteraction(options: ButtonInteractionOptions): ApiInterac
 	return payload;
 }
 
+export interface MenuActionItemInteractionOptions extends BaseInteractionOptions {
+	customId: string;
+	message?: ApiMessage;
+}
+
+/**
+ * A click on a Default or Danger Menu Action Item (type 26) inside an Overflow Menu. Link items send no
+ * interaction, so there is nothing to build for them.
+ */
+export function menuActionItemInteraction(options: MenuActionItemInteractionOptions): ApiInteractionPayload {
+	const payload = baseInteraction(options, 3);
+	const source = findComponentNode(options.message?.components, options.customId);
+	payload.data = {
+		custom_id: options.customId,
+		component_type: 26,
+		...(typeof source?.id === 'number' ? { id: source.id } : {}),
+	};
+	payload.message =
+		options.message ??
+		apiMessage({
+			channelId: payload.channel_id,
+			...(payload.guild_id === undefined ? {} : { guildId: payload.guild_id }),
+		});
+	return payload;
+}
+
 export interface SelectMenuInteractionOptions extends BaseInteractionOptions {
 	customId: string;
 	values: string[];
@@ -581,10 +608,15 @@ export interface ModalSelectField {
 }
 
 /**
- * A modal field value: a string (TextInput), a `string[]` (string select — shorthand for `modalSelect(values)`), an
- * `ApiAttachment[]` (FileUpload), or a {@link modalSelect} for a user/role/channel/mentionable select.
+ * A modal field value: a string (TextInput or RadioGroup), a `string[]` (string select — shorthand for
+ * `modalSelect(values)` — or CheckboxGroup), a boolean (Checkbox), a number (ColorPicker RGB integer), `null` (an
+ * unselected RadioGroup or optional ColorPicker), an `ApiAttachment[]` (FileUpload), or a {@link modalSelect} for a
+ * user/role/channel/mentionable select.
  */
-export type ModalFields = Record<string, string | string[] | boolean | null | ApiAttachment[] | ModalSelectField>;
+export type ModalFields = Record<
+	string,
+	string | string[] | boolean | number | null | ApiAttachment[] | ModalSelectField
+>;
 
 const SELECT_COMPONENT_TYPE: Record<ModalSelectKind, 3 | 5 | 6 | 7 | 8> = {
 	string: 3,
@@ -643,6 +675,11 @@ function modalResponseField(
 	resolved: ResolvedData,
 	hasResolvedEntities: boolean,
 ): ModalResponseField {
+	if (inputType === 28 || typeof value === 'number') {
+		if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffff))
+			throw new TypeError(`submitModal: "${customId}" needs a color picker RGB integer (0-16777215) or null.`);
+		return { type: 28, custom_id: customId, value };
+	}
 	if (inputType === 21 || value === null) {
 		if (value !== null && typeof value !== 'string')
 			throw new TypeError(`submitModal: "${customId}" needs a radio value.`);

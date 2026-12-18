@@ -20,6 +20,8 @@ export const COMPONENT = {
 	container: 17,
 	label: 18,
 	fileUpload: 19,
+	collapsible: 24,
+	overflowMenu: 25,
 } as const;
 
 export const SELECT_TYPES = new Set<number>([

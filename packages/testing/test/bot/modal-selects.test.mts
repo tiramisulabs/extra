@@ -13,8 +13,10 @@ import {
 	RoleSelectMenu,
 	StringSelectMenu,
 	StringSelectOption,
+	TextInput,
 	UserSelectMenu,
 } from 'seyfert';
+import { ComponentType } from 'seyfert/lib/types';
 import { describe, expect, test } from 'vitest';
 import { apiUser, mockWorld } from '../../src/bot';
 import { createMockBot } from '../../src/bot/bot';
@@ -175,4 +177,50 @@ describe('rendered modal field types', () => {
 		expect(JSON.parse(result.content!)).toEqual({ radio: 'b', checks: ['a'], confirm: false, files: [] });
 		await bot.close();
 	});
+
+	// The pinned Seyfert devDependency has neither a ColorPicker builder nor getColor; this runs against one that does.
+	test.skipIf(!('ColorPicker' in ComponentType))(
+		'color pickers submit an RGB integer, and null for an unselected optional picker',
+		async () => {
+			const colorPicker = (data: { custom_id: string; required?: boolean }) =>
+				({ toJSON: () => ({ type: 28, ...data }) }) as unknown as TextInput;
+			type ColorReader = { getColor(customId: string, required?: boolean): number | undefined };
+
+			@Declare({ name: 'theme', description: 'Theme form' })
+			class Theme extends Command {
+				async run(ctx: CommandContext) {
+					const form = new Modal()
+						.setCustomId('theme-form')
+						.setTitle('Theme')
+						.setComponents([
+							new Label().setLabel('Accent').setComponent(colorPicker({ custom_id: 'accent' })),
+							new Label().setLabel('Banner').setComponent(colorPicker({ custom_id: 'banner', required: false })),
+						]);
+					const submit = await ctx.interaction.modal(form, { waitFor: 30_000 });
+					if (!submit) return;
+					const colors = submit as unknown as ColorReader;
+					await submit.write({
+						content: JSON.stringify({
+							accent: colors.getColor('accent', true),
+							banner: colors.getColor('banner') ?? null,
+							bannerInput: submit.getInputValue('banner') ?? null,
+						}),
+					});
+				}
+			}
+			const bot = await createMockBot({ commands: [Theme] });
+			try {
+				await bot.slash({ name: 'theme' });
+				const result = await bot.submitModal('theme-form', { accent: 0x57f287, banner: null });
+				expect(JSON.parse(result.content!)).toEqual({ accent: 0x57f287, banner: null, bannerInput: null });
+
+				await bot.slash({ name: 'theme' });
+				await expect(bot.submitModal('theme-form', { accent: '#57f287' })).rejects.toThrow(
+					/"accent" needs a color picker RGB integer/,
+				);
+			} finally {
+				await bot.close();
+			}
+		},
+	);
 });
