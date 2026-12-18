@@ -30,6 +30,17 @@ test('replies with pong', async () => {
 
 Use fixtures for isolated handler bodies. Use `createMockBot()` when the test needs Seyfert option parsing, middleware, permissions, components, modals, events, collectors, or captured REST calls.
 
+## Components and modals
+
+`bot.clickButton(customId)`, `bot.selectMenu(customId, values)` and `bot.clickMenuItem(customId)` act on the message that rendered the component, wherever it is nested: action rows, section accessories, containers, collapsible items and overflow menus. Each verb checks the component's type, and refuses disabled components and Link buttons or Link menu items, since Discord sends no interaction for a link. Pass `source` to choose the message, or `allowSyntheticSource: true` to reach a `ComponentCommand` without a rendered message. Actors and `session: false` dispatchers expose the same verbs.
+
+```ts
+await bot.slash({ name: 'moderate' });
+await bot.clickMenuItem('kick'); // a Menu Action Item in the reply's Overflow Menu
+```
+
+`bot.submitModal(customId, fields)` takes a string for text inputs and radio groups, `string[]` for selects and checkbox groups, a boolean for a checkbox, and an RGB integer for a color picker, which the handler reads with `getColor(customId)`. Pass `null` for an optional color picker left empty. Menu Action Items and Color Pickers need a Seyfert release that supports them.
+
 ## Bot identity
 
 `world.botUser({ id?, username?, globalName?, avatar? })` configures the bot's user and returns it, so seeded messages can use it as author. The same profile is used for `client.me`, the bot's guild members, and every message the bot sends. `createMockBot({ botUser })` does the same without a world.

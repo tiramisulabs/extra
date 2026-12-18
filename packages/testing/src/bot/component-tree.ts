@@ -38,14 +38,12 @@ export function selectTypeForInteraction(
 	return type === 3 || (type >= 5 && type <= 8) ? (type as 3 | 5 | 6 | 7 | 8) : undefined;
 }
 
-/** Collect every nested custom_id in a modal's component tree (text inputs, possibly wrapped in Label rows). */
+/**
+ * Collect every nested custom_id in a component tree: modal inputs (possibly wrapped in Label rows), and message
+ * components nested in section accessories, collapsible items, and overflow menus.
+ */
 export function collectComponentCustomIds(components: unknown, into: Set<string>): void {
-	if (!Array.isArray(components)) return;
-	for (const node of components) {
-		if (!node || typeof node !== 'object') continue;
-		const entry = node as { custom_id?: string; component?: unknown; components?: unknown };
-		if (typeof entry.custom_id === 'string') into.add(entry.custom_id);
-		collectComponentCustomIds(entry.components, into);
-		if (entry.component) collectComponentCustomIds([entry.component], into);
-	}
+	walkComponents(components, node => {
+		if (typeof node.custom_id === 'string') into.add(node.custom_id);
+	});
 }

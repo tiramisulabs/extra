@@ -65,6 +65,7 @@ exports[`public API surface > exported names match the committed snapshot 1`] = 
   "memberRemoveEvent",
   "memberUpdateEvent",
   "mentionableOption",
+  "menuActionItemInteraction",
   "messageCommandInteraction",
   "messageCreateEvent",
   "messageDeleteEvent",

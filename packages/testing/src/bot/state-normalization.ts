@@ -278,7 +278,7 @@ export function collectInteractiveComponents(value: unknown, out: InteractiveCom
 	}
 	const raw = asRecord(value);
 	const type = numberValue(raw.type);
-	if (type !== undefined && type >= 2 && type <= 8) {
+	if (type !== undefined && ((type >= 2 && type <= 8) || type === 26)) {
 		const options = arrayValue(raw.options).map(option => {
 			const opt = asRecord(option);
 			return {
@@ -296,19 +296,32 @@ export function collectInteractiveComponents(value: unknown, out: InteractiveCom
 	}
 	if (raw.accessory !== undefined) collectInteractiveComponents(raw.accessory, out);
 	if (Array.isArray(raw.components)) collectInteractiveComponents(raw.components, out);
+	for (const children of nestedGroupComponents(raw)) collectInteractiveComponents(children, out);
+}
+
+/**
+ * The children a node holds inside wrapper objects that are not components themselves: a Collapsible's (24)
+ * `items` and an Overflow Menu's (25) `groups`, each carrying its own `components`. Media Gallery items carry
+ * `media` instead, so they contribute nothing here.
+ */
+function nestedGroupComponents(node: Record<string, unknown>): unknown[][] {
+	const wrappers = [...arrayValue(node.items), ...arrayValue(node.groups)];
+	return wrappers.map(wrapper => asRecord(wrapper).components).filter(Array.isArray);
 }
 
 /**
  * Walk a (possibly nested) Components v2 tree — containers (17), sections (9, plus their `accessory`),
- * action rows (1), etc. — visiting every node so v2 layouts can be surfaced flat for assertions.
+ * action rows (1), collapsible items (24), overflow menu groups (25), labels (18) — visiting every node so v2
+ * layouts can be surfaced flat for assertions.
  */
 export function walkComponents(value: unknown, visit: (node: Record<string, unknown>) => void): void {
 	for (const entry of arrayValue(value)) {
 		const node = asRecord(entry);
 		visit(node);
-		if (node.accessory !== undefined) visit(asRecord(node.accessory));
+		if (node.accessory !== undefined) walkComponents([node.accessory], visit);
 		if (Array.isArray(node.components)) walkComponents(node.components, visit);
 		if (node.component !== undefined) walkComponents([node.component], visit);
+		for (const children of nestedGroupComponents(node)) walkComponents(children, visit);
 	}
 }
 

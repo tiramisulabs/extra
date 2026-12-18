@@ -381,6 +381,14 @@ function normalizeComponent(
 		);
 		return { ...base, children: [...children, ...items] };
 	}
+	if (type === COMPONENT.collapsible || type === COMPONENT.overflowMenu) {
+		// Collapsible items and overflow menu groups are wrappers, not components: surface their components.
+		const wrapper = type === COMPONENT.collapsible ? 'item' : 'group';
+		const nested = arrayValue(type === COMPONENT.collapsible ? record.items : record.groups).flatMap((entry, index) =>
+			normalizeComponents(asRecord(entry).components, `${path} > ${wrapper}[${index}] > components`, parentRaw),
+		);
+		return { ...base, children: [...children, ...nested] };
+	}
 	return { ...base, children, ...(accessory === undefined ? {} : { accessory }) };
 }
 

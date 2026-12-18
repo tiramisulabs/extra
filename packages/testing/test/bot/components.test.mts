@@ -16,9 +16,9 @@ import {
 	StringSelectOption,
 	TextInput,
 } from 'seyfert';
-import { ButtonStyle, TextInputStyle } from 'seyfert/lib/types';
+import { ButtonStyle, ComponentType, TextInputStyle } from 'seyfert/lib/types';
 import { describe, expect, test } from 'vitest';
-import { createMockBot } from '../../src/bot/bot';
+import { createMockBot, Dispatch } from '../../src/bot/bot';
 import { apiActionRow, apiButton, apiSelect, apiTextInput, apiUser } from '../../src/bot/payloads';
 import { mockWorld } from '../../src/bot/world';
 import { rendered } from '../../src/rendered-output';
@@ -489,5 +489,156 @@ describe('component flows', () => {
 		await actor.slash({ name: 'lang' });
 		await actor.slash({ name: 'lang' });
 		expect(seen).toEqual(['es-ES', 'es-ES']);
+	});
+});
+
+// The pinned Seyfert devDependency predates Menu Action Items: it routes component_type 26 to no interaction class and
+// has no 'MenuActionItem' component command type. Source lookup and refusals are the mock's own and run everywhere;
+// the dispatches that need Seyfert to route the click run only against a Seyfert that knows the type.
+const seyfertRoutesMenuItems = 'MenuActionItem' in ComponentType;
+const MENU_ACTION_ITEM = 'MenuActionItem' as string as ComponentCommand['componentType'];
+
+const menuItem = (customId: string, extra: Record<string, unknown> = {}) => ({
+	type: 26,
+	custom_id: customId,
+	label: customId,
+	style: 1,
+	...extra,
+});
+
+/** Container > Collapsible item > Section whose accessory is an Overflow Menu, plus an action row in a second item. */
+function nestedMenuMessage() {
+	return {
+		id: 'menu-message',
+		flags: MessageFlags.IsComponentsV2,
+		components: [
+			{
+				type: 17,
+				components: [
+					{
+						type: 24,
+						items: [
+							{
+								label: 'Moderation',
+								components: [
+									{
+										type: 9,
+										components: [{ type: 10, content: 'Member actions' }],
+										accessory: {
+											type: 25,
+											groups: [
+												{
+													label: 'Actions',
+													components: [menuItem('kick', { id: 41 }), menuItem('ban', { style: 2, disabled: true })],
+												},
+												// Discord forbids a custom_id on a link item; seeding one is the only way to aim a click at it.
+												{ components: [menuItem('history', { style: 3, url: 'https://example.com/history' })] },
+											],
+										},
+									},
+								],
+							},
+							{
+								label: 'Panel',
+								components: [
+									{
+										type: 1,
+										components: [{ type: 2, custom_id: 'refresh', label: 'Refresh', style: ButtonStyle.Primary }],
+									},
+								],
+							},
+						],
+					},
+				],
+			},
+		],
+	};
+}
+
+class KickItem extends ComponentCommand {
+	componentType = MENU_ACTION_ITEM;
+	customId = 'kick';
+	async run(ctx: ComponentContext) {
+		await ctx.write({ content: `kick:${ctx.interaction.componentType}:${ctx.interaction.user.id}` });
+	}
+}
+
+class RefreshButton extends ComponentCommand {
+	componentType = 'Button' as const;
+	customId = 'refresh';
+	async run(ctx: ComponentContext<'Button'>) {
+		await ctx.write({ content: 'refreshed' });
+	}
+}
+
+describe('menu action items', () => {
+	test('lookups descend into collapsible items and overflow menus; links, disabled items and wrong verbs are refused', async () => {
+		const { world, guild, actor, channel } = seedGuildFixture('menu-guards');
+		world.registerMessage(channel.id, nestedMenuMessage());
+		await using bot = await createMockBot({ components: [RefreshButton], world });
+		const source = 'menu-message';
+		const identity = { source, guildId: guild.id, channel, user: actor.user };
+
+		expect((await bot.clickButton('refresh', identity)).content).toBe('refreshed');
+		await expect(bot.clickMenuItem('history', identity)).rejects.toThrow(/component "history".+is a link/);
+		await expect(bot.clickMenuItem('history', { ...identity, allowTamperedInput: true })).rejects.toThrow(/is a link/);
+		await expect(bot.clickMenuItem('ban', identity)).rejects.toThrow(/component "ban".+disabled/);
+		await expect(bot.clickButton('kick', identity)).rejects.toThrow(
+			/is a menu action item \(type 26\), not a button.+clickMenuItem\("kick"\)/s,
+		);
+		await expect(bot.selectMenu('kick', ['x'], identity)).rejects.toThrow(/is a menu action item \(type 26\)/);
+		await expect(bot.clickMenuItem('refresh', identity)).rejects.toThrow(
+			/is a button \(type 2\), not a menu action item.+clickButton\("refresh"\)/s,
+		);
+		await expect(bot.clickMenuItem('absent', identity)).rejects.toThrow(
+			/does not contain a component with customId "absent"/,
+		);
+	});
+
+	test.skipIf(!seyfertRoutesMenuItems)(
+		'a MenuActionItem component command receives nested clicks from the bot, actors, dispatchers and synthetic sources',
+		async () => {
+			const { world, guild, actor, channel } = seedGuildFixture('menu-click');
+			world.registerMessage(channel.id, nestedMenuMessage());
+			await using bot = await createMockBot({ components: [KickItem], world });
+			const source = 'menu-message';
+			// 26 is ComponentType.MenuActionItem, which the pinned Seyfert's types do not declare.
+			const expected = `kick:26:${actor.user.id}`;
+
+			expect((await bot.clickMenuItem('kick', { source, guildId: guild.id, channel, user: actor.user })).content).toBe(
+				expected,
+			);
+			const stateful = bot.actor({ member: actor, guildId: guild.id, channel });
+			expect((await stateful.clickMenuItem('kick', { source })).content).toBe(expected);
+			const raw = bot.actor({ member: actor, guildId: guild.id, channel, session: false });
+			const flow = raw.clickMenuItem('kick', { source });
+			expect(flow).toBeInstanceOf(Dispatch);
+			expect((await flow).content).toBe(expected);
+			const panelist = bot.actor({ member: actor, guildId: guild.id, channel, allowSyntheticSource: true });
+			expect((await panelist.clickMenuItem('kick')).content).toBe(expected);
+		},
+	);
+
+	test.skipIf(!seyfertRoutesMenuItems)('a collector on the reply receives a source-less menu item click', async () => {
+		const picked: string[] = [];
+		@Declare({ name: 'moderate', description: 'Posts an overflow menu' })
+		class ModerateCommand extends Command {
+			async run(ctx: CommandContext) {
+				const row = { type: 1, components: [{ type: 25, groups: [{ components: [menuItem('warn')] }] }] };
+				// The pinned Seyfert's write() types do not list Overflow Menus yet.
+				await ctx.write({ flags: MessageFlags.IsComponentsV2, components: [row] as never });
+				const message = await ctx.fetchResponse();
+				message.createComponentCollector().run('warn', async interaction => {
+					picked.push(interaction.customId);
+					await interaction.write({ content: 'warned' });
+				});
+			}
+		}
+
+		await using bot = await createMockBot({ commands: [ModerateCommand] });
+		const moderator = bot.actor({ user: apiUser({ id: 'menu-moderator' }) });
+		await moderator.slash({ name: 'moderate' });
+		expect((await moderator.clickMenuItem('warn')).content).toBe('warned');
+		expect(picked).toEqual(['warn']);
 	});
 });

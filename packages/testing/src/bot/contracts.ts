@@ -416,6 +416,7 @@ export interface Actor {
 	entryPoint(options?: EntryPointInteractionOptions): Promise<DispatchResult>;
 	submitModal(customId: string, fields?: ModalFields, options?: ModalSubmitOptions): Promise<DispatchResult>;
 	clickButton(customId: string, options?: Parameters<MockBot['clickButton']>[1]): Promise<DispatchResult>;
+	clickMenuItem(customId: string, options?: Parameters<MockBot['clickMenuItem']>[1]): Promise<DispatchResult>;
 	selectMenu(
 		customId: string,
 		values: string[],
@@ -449,6 +450,7 @@ export interface Dispatcher {
 	entryPoint(options?: EntryPointInteractionOptions): Dispatch<DispatchResult>;
 	submitModal(customId: string, fields?: ModalFields, options?: ModalSubmitOptions): Dispatch<DispatchResult>;
 	clickButton(customId: string, options?: Parameters<MockBot['clickButton']>[1]): Dispatch<DispatchResult>;
+	clickMenuItem(customId: string, options?: Parameters<MockBot['clickMenuItem']>[1]): Dispatch<DispatchResult>;
 	selectMenu(
 		customId: string,
 		values: string[],
@@ -474,6 +476,7 @@ export interface AutocompleteResult extends DispatchResult {
 export const DISPATCHER_VERBS = [
 	'slash',
 	'clickButton',
+	'clickMenuItem',
 	'selectMenu',
 	'submitModal',
 	'say',

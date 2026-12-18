@@ -36,6 +36,7 @@ import { type InputCheckpoint, InteractionSessions, matchesCollector } from './i
 import {
 	type BaseInteractionOptions,
 	type ButtonInteractionOptions,
+	type MenuActionItemInteractionOptions,
 	type ModalFields,
 	type SelectMenuInteractionOptions,
 } from './interactions';
@@ -84,6 +85,34 @@ function resolveDefaultUser(world: WorldData | undefined): ApiUser {
 	return humanIds.size === 1 && sole ? sole : apiUser({ id: TEST_USER_ID, username: 'slipher-tester' });
 }
 
+/** The verbs that dispatch a MESSAGE_COMPONENT interaction from a rendered message component. */
+export type ComponentVerb = 'clickButton' | 'selectMenu' | 'clickMenuItem';
+
+/** Which component wire types each verb dispatches, and how to name them in a verb-mismatch error. */
+const COMPONENT_VERBS: Record<
+	ComponentVerb,
+	{ noun: string; accepts(type: number): boolean; usage(id: string): string }
+> = {
+	clickButton: { noun: 'a button', accepts: type => type === 2, usage: id => `bot.clickButton("${id}")` },
+	selectMenu: {
+		noun: 'a select menu',
+		accepts: type => type === 3 || (type >= 5 && type <= 8),
+		usage: id => `bot.selectMenu("${id}", [values])`,
+	},
+	clickMenuItem: {
+		noun: 'a menu action item',
+		accepts: type => type === 26,
+		usage: id => `bot.clickMenuItem("${id}")`,
+	},
+};
+
+/** Link buttons (type 2, style 5) and link menu action items (type 26, style 3) navigate instead of interacting. */
+function isLinkComponent(component: Record<string, unknown>): boolean {
+	const type = numberValue(component.type);
+	const style = numberValue(component.style);
+	return (type === 2 && style === 5) || (type === 26 && style === 3);
+}
+
 export abstract class MockBotSurface {
 	abstract clickButton(
 		customId: string,
@@ -93,6 +122,10 @@ export abstract class MockBotSurface {
 		customId: string,
 		values: string[],
 		options?: Omit<SelectMenuInteractionOptions, 'customId' | 'values' | 'message'> & ComponentSourceOptions,
+	): Promise<DispatchResult>;
+	abstract clickMenuItem(
+		customId: string,
+		options?: Omit<MenuActionItemInteractionOptions, 'customId' | 'message'> & ComponentSourceOptions,
 	): Promise<DispatchResult>;
 	/** Identity a dispatch runs as when the caller names none; the world's sole human member if it has one. */
 	readonly defaultUser: ApiUser;
@@ -441,7 +474,7 @@ export abstract class MockBotSurface {
 		return `no handler matched customId "${customId}". Registered ${kindName} handlers: ${listed}. Check the customId/filter.`;
 	}
 
-	protected assertSyntheticComponentAllowed(verb: 'clickButton' | 'selectMenu', customId: string): void {
+	protected assertSyntheticComponentAllowed(verb: ComponentVerb, customId: string): void {
 		if (this.hasComponentCommand()) return;
 		throw new TypeError(
 			`${verb}: allowSyntheticSource can only dispatch to a ComponentCommand, but no component command is registered ` +
@@ -451,30 +484,26 @@ export abstract class MockBotSurface {
 
 	/**
 	 * Structural cross-check: seyfert collectors route purely by customId (no type filter), so clicking a button
-	 * on a customId that the source message actually declares as a select menu (or vice versa) would silently
-	 * fire the wrong handler — a false green where the handler reads `.values` off a button interaction. When the
-	 * resolved message carries the component definition, assert the dispatch verb matches the declared type.
+	 * on a customId that the source message actually declares as a select menu or a menu action item (or any
+	 * other mix) would silently fire the wrong handler — a false green where the handler reads `.values` off a
+	 * button interaction. When the resolved message carries the component definition, assert the dispatch verb
+	 * matches the declared type.
 	 */
-	protected assertComponentVerbType(verb: 'clickButton' | 'selectMenu', customId: string, message: ApiMessage): void {
+	protected assertComponentVerbType(verb: ComponentVerb, customId: string, message: ApiMessage): void {
 		const type = findComponentType(message.components, customId);
 		if (type === undefined) return;
-		const isSelect = type === 3 || (type >= 5 && type <= 8);
-		if (verb === 'clickButton' && isSelect) {
-			throw new TypeError(
-				`clickButton: customId "${customId}" on this message is a select menu (type ${type}), not a button. ` +
-					`Use bot.selectMenu("${customId}", [values]) instead.`,
-			);
-		}
-		if (verb === 'selectMenu' && type === 2) {
-			throw new TypeError(
-				`selectMenu: customId "${customId}" on this message is a button (type 2), not a select menu. ` +
-					`Use bot.clickButton("${customId}") instead.`,
-			);
-		}
+		const declared = (Object.keys(COMPONENT_VERBS) as ComponentVerb[]).find(candidate =>
+			COMPONENT_VERBS[candidate].accepts(type),
+		);
+		if (declared === undefined || declared === verb) return;
+		throw new TypeError(
+			`${verb}: customId "${customId}" on this message is ${COMPONENT_VERBS[declared].noun} (type ${type}), ` +
+				`not ${COMPONENT_VERBS[verb].noun}. Use ${COMPONENT_VERBS[declared].usage(customId)} instead.`,
+		);
 	}
 
 	protected requireComponentOnMessage(
-		verb: 'clickButton' | 'selectMenu',
+		verb: ComponentVerb,
 		customId: string,
 		message: ApiMessage,
 		allowTampered = false,
@@ -487,6 +516,13 @@ export abstract class MockBotSurface {
 			);
 		}
 		this.assertComponentVerbType(verb, customId, message);
+		// Discord sends no interaction for a link at all, so unlike `disabled` this is not tamperable input.
+		if (isLinkComponent(component)) {
+			throw new TypeError(
+				`${verb}: component "${customId}" on source message "${message.id}" is a link; clicking it opens its url ` +
+					'and sends no interaction.',
+			);
+		}
 		if (component.disabled === true && !allowTampered) {
 			throw new TypeError(`${verb}: component "${customId}" on source message "${message.id}" is disabled.`);
 		}
@@ -718,15 +754,15 @@ export abstract class MockBotSurface {
 	}
 
 	/**
-	 * Resolve which message a component dispatch (clickButton/selectMenu) acts on. With an explicit `source`
-	 * (message id or a {@link RecordedAction}) that wins; otherwise resolution is intentionally GLOBAL — it
+	 * Resolve which message a component dispatch (clickButton/selectMenu/clickMenuItem) acts on. With an explicit
+	 * `source` (message id or a {@link RecordedAction}) that wins; otherwise resolution is intentionally GLOBAL — it
 	 * falls back to the most recent sent / interaction-original message across ALL dispatches. That is the
 	 * normal sequential collector flow: a button-click dispatch resolves the message a PRIOR dispatch wrote,
 	 * so making it per-dispatch would break stepping a single user through a multi-dispatch flow.
 	 *
 	 * Under CONCURRENCY this source-less fallback is inherently ambiguous: with several dispatches in flight,
 	 * "the most recent message" is a race. When dispatching concurrently, pass an explicit `source` to
-	 * clickButton/selectMenu to disambiguate which message the component is on. (Gate scoping via
+	 * the component verb to disambiguate which message the component is on. (Gate scoping via
 	 * {@link Dispatch.until} is per-dispatch; this message resolution is deliberately not.)
 	 */
 	protected resolveMessageSource(source?: string | RecordedAction): { id: string; channel_id?: string } | undefined {
@@ -750,7 +786,7 @@ export abstract class MockBotSurface {
 	 */
 	protected resolveCurrentComponentSource(
 		sessionKey: string,
-		verb: 'clickButton' | 'selectMenu',
+		verb: ComponentVerb,
 		customId: string,
 	): { id: string; channel_id?: string } | undefined {
 		const candidates = new Map<string, { id: string; channel_id?: string }>();
@@ -832,7 +868,7 @@ export abstract class MockBotSurface {
 
 	protected hydrateSourceMessage(
 		source: { id: string; channel_id?: string },
-		strict?: { verb: 'clickButton' | 'selectMenu'; customId: string },
+		strict?: { verb: ComponentVerb; customId: string },
 		userId?: string,
 	): ApiMessage {
 		const stored = source.channel_id
@@ -883,7 +919,7 @@ export abstract class MockBotSurface {
 	}
 
 	protected assertNoConcurrentImplicitComponentSource(
-		verb: 'clickButton' | 'selectMenu',
+		verb: ComponentVerb,
 		customId: string,
 		sourceProvided: boolean,
 	): void {

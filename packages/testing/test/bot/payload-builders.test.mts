@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import {
 	buttonInteraction,
 	chatInputInteraction,
+	menuActionItemInteraction,
 	modalSubmitInteraction,
 	selectMenuInteraction,
 	userOption,
@@ -89,6 +90,28 @@ describe('payload and interaction builders', () => {
 
 		const button = buttonInteraction({ customId: 'open', message });
 		expect(button).toMatchObject({ type: 3, data: { custom_id: 'open', component_type: 2, id: 2 } });
+
+		// A menu action item sits two wrappers deep (overflow menu group inside a section accessory); its id still
+		// comes from the rendered node, and the click carries no values.
+		const menuMessage = apiMessage({
+			components: [
+				{
+					type: 9,
+					id: 10,
+					components: [{ type: 10, id: 11, content: 'Member' }],
+					accessory: {
+						type: 25,
+						id: 12,
+						groups: [{ components: [{ type: 26, id: 13, custom_id: 'kick', label: 'Kick' }] }],
+					},
+				},
+			],
+		});
+		expect(menuActionItemInteraction({ customId: 'kick', message: menuMessage }).data).toEqual({
+			custom_id: 'kick',
+			component_type: 26,
+			id: 13,
+		});
 		expect(selectMenuInteraction({ customId: 'choose', values: ['one'], message }).data.id).toBe(4);
 
 		const simpleModal = modalSubmitInteraction({ customId: 'feedback', fields: { rating: '5' } });
@@ -110,5 +133,25 @@ describe('payload and interaction builders', () => {
 			{ type: 18, id: 103, component: { type: 21, id: 104, custom_id: 'radio', value: 'a' } },
 			{ type: 18, id: 107, component: { type: 23, id: 108, custom_id: 'confirm', value: false } },
 		]);
+
+		// A rendered color picker owns `null` (an unselected optional picker); without a definition `null` stays a radio.
+		const colors = [
+			{ type: 18, id: 1, component: { type: 28, id: 2, custom_id: 'accent' } },
+			{ type: 18, id: 3, component: { type: 28, id: 4, custom_id: 'banner', required: false } },
+		];
+		expect(
+			modalSubmitInteraction({ customId: 'theme', fields: { banner: null, accent: 0x57f287 } }, colors).data
+				?.components,
+		).toEqual([
+			{ type: 18, id: 1, component: { type: 28, id: 2, custom_id: 'accent', value: 0x57f287 } },
+			{ type: 18, id: 3, component: { type: 28, id: 4, custom_id: 'banner', value: null } },
+		]);
+		expect(modalSubmitInteraction({ customId: 'theme', fields: { accent: 0 } }).data?.components).toEqual([
+			{ type: 18, component: { type: 28, custom_id: 'accent', value: 0 } },
+		]);
+		for (const invalid of ['#57f287', 0x1000000, -1, 1.5])
+			expect(() => modalSubmitInteraction({ customId: 'theme', fields: { accent: invalid } }, colors)).toThrow(
+				/"accent" needs a color picker RGB integer/,
+			);
 	});
 });

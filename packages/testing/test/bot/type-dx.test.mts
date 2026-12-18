@@ -86,6 +86,7 @@ function assertStatefulInteractionTypes(bot: MockBot): void {
 	expectAssignable<Promise<DispatchResult>>(bot.slash(GreetCommand, { options: { name: 'type-only' } }));
 	expectAssignable<Promise<DispatchResult>>(bot.submitModal('type-only'));
 	expectAssignable<Promise<DispatchResult>>(bot.clickButton('type-only'));
+	expectAssignable<Promise<DispatchResult>>(bot.clickMenuItem('type-only'));
 	expectAssignable<Promise<DispatchResult>>(bot.selectMenu('type-only', ['value']));
 	expectAssignable<Promise<UserMenuResult>>(bot.userMenu({ name: 'type-only' }));
 	expectAssignable<Promise<MessageMenuResult>>(bot.messageMenu({ name: 'type-only' }));
@@ -98,6 +99,7 @@ function assertStatefulInteractionTypes(bot: MockBot): void {
 	expectAssignable<Dispatch<DispatchResult>>(raw.slash(GreetCommand, { options: { name: 'type-only' } }));
 	expectAssignable<Dispatch<DispatchResult>>(raw.submitModal('type-only'));
 	expectAssignable<Dispatch<DispatchResult>>(raw.clickButton('type-only'));
+	expectAssignable<Dispatch<DispatchResult>>(raw.clickMenuItem('type-only'));
 	expectAssignable<Dispatch<DispatchResult>>(raw.selectMenu('type-only', ['value']));
 	expectAssignable<Dispatch<UserMenuResult>>(raw.userMenu({ name: 'type-only' }));
 	expectAssignable<Dispatch<MessageMenuResult>>(raw.messageMenu({ name: 'type-only' }));
@@ -167,6 +169,7 @@ function assertStatefulInteractionTypes(bot: MockBot): void {
 	expectAssignable<Promise<DispatchResult>>(actor.slash(GreetCommand, { options: { name: 'type-only' } }));
 	expectAssignable<Promise<DispatchResult>>(actor.submitModal('type-only'));
 	expectAssignable<Promise<DispatchResult>>(actor.clickButton('type-only'));
+	expectAssignable<Promise<DispatchResult>>(actor.clickMenuItem('type-only'));
 	expectAssignable<Promise<DispatchResult>>(actor.selectMenu('type-only', ['value']));
 	expectAssignable<Promise<UserMenuResult>>(actor.userMenu({ name: 'type-only' }));
 	expectAssignable<Promise<MessageMenuResult>>(actor.messageMenu({ name: 'type-only' }));
