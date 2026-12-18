@@ -39,7 +39,7 @@ await bot.slash({ name: 'moderate' });
 await bot.clickMenuItem('kick'); // a Menu Action Item in the reply's Overflow Menu
 ```
 
-`bot.submitModal(customId, fields)` takes a string for text inputs and radio groups, `string[]` for selects and checkbox groups, a boolean for a checkbox, and an RGB integer for a color picker, which the handler reads with `getColor(customId)`. Pass `null` for an optional color picker left empty. Menu Action Items and Color Pickers need a Seyfert release that supports them.
+`bot.submitModal(customId, fields)` takes a string for text inputs and radio groups, `string[]` for selects and checkbox groups, a boolean for a checkbox, and an RGB integer for a color picker, which the handler reads with `getColor(customId)`. Pass `null` for an optional color picker left empty. Menu Action Items and Color Pickers need Seyfert 6.2.0 or later.
 
 ## Bot identity
 

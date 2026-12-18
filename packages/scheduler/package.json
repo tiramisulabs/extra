@@ -1,6 +1,6 @@
 {
 	"name": "@slipher/scheduler",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"private": false,
 	"license": "MIT",
 	"publishConfig": {
@@ -60,7 +60,7 @@
 		"bullmq": "6.1.2",
 		"bullmq-v5": "npm:bullmq@5.79.3",
 		"ioredis": "^5.10.1",
-		"seyfert": "6.0.0",
+		"seyfert": "6.2.0",
 		"typescript": "7.1.0-beta"
 	}
 }

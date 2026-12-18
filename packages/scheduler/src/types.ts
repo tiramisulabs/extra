@@ -128,7 +128,7 @@ export interface SchedulerPlugin
 export interface SchedulerClientLike {
 	initialized?: boolean;
 	logger?: SchedulerLogger;
-	scheduler?: SchedulerRegistry;
+	scheduler?: unknown;
 }
 
 export interface MemorySchedulerOptions {
